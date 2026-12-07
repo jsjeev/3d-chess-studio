@@ -9,6 +9,7 @@ import {
   Copy,
   Crown,
   Flag,
+  Flame,
   Globe,
   Handshake,
   Lightbulb,
@@ -36,12 +37,18 @@ import {
   AnyPieceSymbol,
   EXOTIC_PIECES,
   ExoticPieceMap,
-  ExoticPieceSymbol,
   applyHybridMove,
   getHybridLegalMoves,
   isExoticType,
   isInCheckHybrid,
 } from '../shared/fairyPieces';
+import {
+  applyExtremeBoardPower,
+  applySingleBoardPieceEdit,
+  ExtremeBoardPowerId,
+  StaffMatchPowerId,
+} from '../shared/extremePowers';
+import { getRolePermissions, isStaffRole } from '../shared/roles';
 import { engineClient } from './engine/engineClient';
 import {
   acceptFairPlayPolicy,
@@ -272,6 +279,17 @@ export function App() {
     exotic: {},
   });
   const onlineColorRef = useRef<PlayerColor | null>(null);
+  const onlineMetaRef = useRef<{
+    roomCode: string | null;
+    status: OnlineRoomState['status'];
+    playerName: string;
+    fairPlayAccepted: boolean;
+  }>({
+    roomCode: null,
+    status: 'disconnected',
+    playerName: 'Player',
+    fairPlayAccepted: false,
+  });
 
   useEffect(() => {
     baseStateRef.current = { fen: baseFen, exotic: baseExoticPieces };
@@ -279,7 +297,20 @@ export function App() {
 
   useEffect(() => {
     onlineColorRef.current = onlineRoom.playerColor;
-  }, [onlineRoom.playerColor]);
+    onlineMetaRef.current = {
+      roomCode: onlineRoom.roomCode,
+      status: onlineRoom.status,
+      playerName,
+      fairPlayAccepted: currentUser ? currentUser.fairPlayAccepted : guestFairPlayAccepted,
+    };
+  }, [
+    onlineRoom.playerColor,
+    onlineRoom.roomCode,
+    onlineRoom.status,
+    playerName,
+    currentUser,
+    guestFairPlayAccepted,
+  ]);
 
   useEffect(() => {
     const onResize = () => setIsMobile(window.innerWidth <= 768);
@@ -370,16 +401,21 @@ export function App() {
     return c.pgn();
   }, [baseFen, moveHistory]);
 
+  const rolePerms = useMemo(() => getRolePermissions(currentUser?.role), [currentUser?.role]);
+
   const isBoardInteractive = useMemo(() => {
     if (mode === 'analysis') return true;
     if (gameOver) return false;
     if (viewPly !== moveHistory.length) return false;
+    if ((mode === 'bot' || mode === 'offline') && rolePerms.canSpawnStandardPieces && ownerEditMode !== null) {
+      return true;
+    }
     if (mode === 'offline') return true;
     if (mode === 'bot') return !botThinking && displayedChess.turn() === playerSideInBot;
     if (mode === 'online') {
       if (
         onlineRoom.status === 'playing' &&
-        currentUser?.role === 'owner' &&
+        rolePerms.canSpawnStandardPieces &&
         ownerEditMode !== null
       ) {
         return true;
@@ -401,7 +437,7 @@ export function App() {
     playerSideInBot,
     onlineRoom.status,
     onlineRoom.playerColor,
-    currentUser?.role,
+    rolePerms.canSpawnStandardPieces,
     ownerEditMode,
   ]);
 
@@ -724,11 +760,47 @@ export function App() {
     [mode, onlineRoom.roomCode, applyLocalMove]
   );
 
+  const triggerLocalBoardPower = useCallback(
+    (power: ExtremeBoardPowerId, targetColor?: PlayerColor): string | null => {
+      if (!rolePerms.isStaff) return 'Staff permissions required.';
+      if (mode === 'analysis') {
+        setMode('offline');
+      }
+      const actorLabel = currentUser?.title || 'Staff';
+      const color =
+        targetColor || (mode === 'bot' ? playerSideInBot : displayedChess.turn());
+      const res = applyExtremeBoardPower(displayedFen, displayedExoticPieces, {
+        power,
+        targetColor: color,
+        actorLabel,
+      });
+      if ('error' in res) return res.error;
+      baseStateRef.current = { fen: res.fen, exotic: res.exoticPieces };
+      setBaseFen(res.fen);
+      setBaseExoticPieces(res.exoticPieces);
+      setMoveHistory([]);
+      setViewPly(0);
+      setGameOver(null);
+      setSelectedSquare(null);
+      soundManager.playMove();
+      return null;
+    },
+    [
+      rolePerms.isStaff,
+      mode,
+      currentUser?.title,
+      playerSideInBot,
+      displayedChess,
+      displayedFen,
+      displayedExoticPieces,
+    ]
+  );
+
   const handleSquareClick = useCallback(
     (square: Square) => {
       if (!isBoardInteractive) return;
 
-      if (currentUser?.role === 'owner' && ownerEditMode !== null) {
+      if (rolePerms.canSpawnStandardPieces && ownerEditMode !== null) {
         if (mode === 'online' && onlineRoom.roomCode) {
           onlineClient
             .send({
@@ -745,37 +817,24 @@ export function App() {
           if (!ownerMultiPlace) setOwnerEditMode(null);
           return;
         }
-        if (mode === 'offline') {
-          const tempChess = new Chess(displayedFen);
-          const nextExotic: ExoticPieceMap = { ...displayedExoticPieces };
-          const existingStd = tempChess.get(square);
-
-          if (ownerEditMode === 'remove') {
-            if (existingStd?.type === 'k') return;
-            delete nextExotic[square];
-            if (existingStd) tempChess.remove(square);
-          } else {
-            if (existingStd?.type === 'k') return;
-            if (isExoticType(ownerPieceType)) {
-              if (existingStd) tempChess.remove(square);
-              nextExotic[square] = {
-                type: ownerPieceType as ExoticPieceSymbol,
-                color: ownerPieceColor,
-              };
-            } else {
-              delete nextExotic[square];
-              tempChess.put(
-                { type: ownerPieceType as Exclude<PieceSymbol, 'k'>, color: ownerPieceColor },
-                square
-              );
-            }
+        if (mode === 'offline' || mode === 'bot') {
+          const res = applySingleBoardPieceEdit(displayedFen, displayedExoticPieces, {
+            action: ownerEditMode,
+            square,
+            pieceType: ownerPieceType,
+            color: ownerPieceColor,
+            actorLabel: currentUser?.title || 'Staff',
+            allowExotic: rolePerms.canSpawnExoticPieces,
+          });
+          if (!('error' in res)) {
+            baseStateRef.current = { fen: res.fen, exotic: res.exoticPieces };
+            setBaseFen(res.fen);
+            setBaseExoticPieces(res.exoticPieces);
+            setMoveHistory([]);
+            setViewPly(0);
+            setSelectedSquare(null);
+            soundManager.playMove();
           }
-          setBaseFen(tempChess.fen());
-          setBaseExoticPieces(nextExotic);
-          setMoveHistory([]);
-          setViewPly(0);
-          setSelectedSquare(null);
-          soundManager.playMove();
           if (!ownerMultiPlace) setOwnerEditMode(null);
           return;
         }
@@ -829,34 +888,81 @@ export function App() {
     ]
   );
 
-  // Bot turn trigger
+  // Bot turn trigger (with exotic-piece + timeout anti-freeze fallback)
   useEffect(() => {
     if (mode !== 'bot' || gameOver || viewPly !== moveHistory.length) return;
     if (displayedChess.turn() === playerSideInBot) return;
 
     const sessionId = gameSessionIdRef.current;
     const fenSnapshot = displayedFen;
+    const exoticSnapshot = displayedExoticPieces;
+    const hasExotic = Object.keys(exoticSnapshot).length > 0;
+    let settled = false;
     setBotThinking(true);
 
+    const playHybridBotFallback = () => {
+      if (settled || gameSessionIdRef.current !== sessionId) return;
+      settled = true;
+      setBotThinking(false);
+      const legal = getHybridLegalMoves(fenSnapshot, exoticSnapshot);
+      if (legal.length === 0) {
+        const turn = fenSnapshot.split(' ')[1] === 'b' ? 'b' : 'w';
+        const inCheck = isInCheckHybrid(fenSnapshot, exoticSnapshot, turn);
+        setGameOver(
+          inCheck
+            ? { result: turn === 'w' ? '0-1' : '1-0', reason: 'Checkmate' }
+            : { result: '1/2-1/2', reason: 'Stalemate' }
+        );
+        soundManager.playGameEnd();
+        return;
+      }
+      const preferred =
+        legal.filter((m) => Boolean(m.captured) || Boolean(m.promotion)) || [];
+      const pool = preferred.length > 0 ? preferred : legal;
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      applyLocalMove(
+        pick.from,
+        pick.to,
+        (pick.promotion as Exclude<PieceSymbol, 'p' | 'k'> | undefined) ?? 'q'
+      );
+    };
+
+    const timeoutGuard = setTimeout(playHybridBotFallback, 6500);
+
     const timer = setTimeout(() => {
+      if (hasExotic) {
+        playHybridBotFallback();
+        return;
+      }
       engineClient
         .requestBotMove(fenSnapshot, botDifficulty)
         .then((res) => {
-          if (gameSessionIdRef.current !== sessionId) return;
-          setBotThinking(false);
+          if (settled || gameSessionIdRef.current !== sessionId) return;
           if (res.uci && res.uci.length >= 4) {
             const from = res.uci.slice(0, 2) as Square;
             const to = res.uci.slice(2, 4) as Square;
             const promo = (res.uci[4] as Exclude<PieceSymbol, 'p' | 'k'> | undefined) ?? 'q';
-            applyLocalMove(from, to, promo);
+            settled = true;
+            setBotThinking(false);
+            if (!applyLocalMove(from, to, promo)) {
+              settled = false;
+              playHybridBotFallback();
+            }
+            return;
           }
+          playHybridBotFallback();
         })
         .catch(() => {
-          if (gameSessionIdRef.current === sessionId) setBotThinking(false);
+          playHybridBotFallback();
         });
     }, 180);
 
-    return () => clearTimeout(timer);
+    return () => {
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(timeoutGuard);
+      setBotThinking(false);
+    };
   }, [
     mode,
     gameOver,
@@ -865,6 +971,7 @@ export function App() {
     displayedChess,
     playerSideInBot,
     displayedFen,
+    displayedExoticPieces,
     botDifficulty,
     applyLocalMove,
   ]);
@@ -882,19 +989,27 @@ export function App() {
     ).turn();
 
     const interval = setInterval(() => {
-      setClocks((prev) => {
-        const nextVal = Math.max(0, prev[turn] - 0.1);
-        if (nextVal <= 0 && mode !== 'online') {
-          const result: '1-0' | '0-1' = turn === 'w' ? '0-1' : '1-0';
-          setGameOver({ result, reason: 'Time expired' });
-          soundManager.playGameEnd();
-        }
-        return { ...prev, [turn]: nextVal };
-      });
+      setClocks((prev) => ({
+        ...prev,
+        [turn]: Math.max(0, prev[turn] - 0.1),
+      }));
     }, 100);
 
     return () => clearInterval(interval);
-  }, [mode, gameOver, onlineRoom.status, timeControl.initialSeconds, moveHistory, baseFen]);
+  }, [mode, gameOver, onlineRoom.status, timeControl.initialSeconds, moveHistory.length, baseFen]);
+
+  // Handle clean local clock timeout outside setState updater
+  useEffect(() => {
+    if (mode === 'online' || mode === 'analysis' || gameOver) return;
+    if (timeControl.initialSeconds <= 0 || moveHistory.length === 0) return;
+    if (clocks.w <= 0) {
+      setGameOver({ result: '0-1', reason: 'Time expired' });
+      soundManager.playGameEnd();
+    } else if (clocks.b <= 0) {
+      setGameOver({ result: '1-0', reason: 'Time expired' });
+      soundManager.playGameEnd();
+    }
+  }, [mode, gameOver, timeControl.initialSeconds, moveHistory.length, clocks.w, clocks.b]);
 
   // Online WebSocket event subscription
   useEffect(() => {
@@ -915,6 +1030,7 @@ export function App() {
       }
 
       if (msg.type === 'disconnected') {
+        const meta = onlineMetaRef.current;
         setOnlineRoom((prev) => {
           if (prev.status === 'searching') {
             return {
@@ -928,6 +1044,24 @@ export function App() {
           }
           return prev;
         });
+        if ((meta.status === 'playing' || meta.status === 'waiting') && meta.roomCode) {
+          const roomToRejoin = meta.roomCode;
+          setTimeout(() => {
+            if (
+              onlineMetaRef.current.roomCode === roomToRejoin &&
+              (onlineMetaRef.current.status === 'playing' || onlineMetaRef.current.status === 'waiting')
+            ) {
+              onlineClient
+                .send({
+                  type: 'join_room',
+                  roomCode: roomToRejoin,
+                  playerName: onlineMetaRef.current.playerName,
+                  fairPlayAccepted: onlineMetaRef.current.fairPlayAccepted,
+                })
+                .catch(() => {});
+            }
+          }, 1200);
+        }
         return;
       }
 
@@ -969,6 +1103,9 @@ export function App() {
         baseStateRef.current = { fen: msg.fen, exotic: msg.exoticPieces ?? {} };
         setBaseFen(msg.fen);
         setBaseExoticPieces(msg.exoticPieces ?? {});
+        if (msg.clocks) {
+          setClocks({ w: msg.clocks.w, b: msg.clocks.b });
+        }
         setMoveHistory([]);
         setViewPly(0);
         setSelectedSquare(null);
@@ -978,7 +1115,7 @@ export function App() {
             ...prev.slice(-40),
             {
               senderName: 'System',
-              senderTitle: 'Owner',
+              senderTitle: currentUser?.title || 'Staff',
               text: msg.editNotice!,
               ts: Date.now(),
             },
@@ -1488,8 +1625,8 @@ export function App() {
               <Bot size={16} />
             ) : roleInfo?.role === 'owner' ? (
               <Crown size={15} color="#fbbf24" />
-            ) : roleInfo?.role === 'admin' ? (
-              <Shield size={15} color="#c4b5fd" />
+            ) : isStaffRole(roleInfo?.role) ? (
+              <Shield size={15} color="#7dd3fc" />
             ) : (
               <span>{c === 'w' ? 'W' : 'B'}</span>
             )}
@@ -1517,6 +1654,216 @@ export function App() {
           >
             {formatClock(clocks[c])}
           </div>
+        )}
+      </div>
+    );
+  };
+
+  const staffPanelLabel = rolePerms.isOwner
+    ? 'Owner Panel'
+    : rolePerms.superAdminTier > 0
+    ? `Super Admin T${rolePerms.superAdminTier}`
+    : 'Admin Panel';
+
+  const triggerPower = (power: StaffMatchPowerId, targetSide?: PlayerColor, seconds?: number) => {
+    const side =
+      targetSide ||
+      (mode === 'online' ? onlineRoom.playerColor || 'w' : mode === 'bot' ? playerSideInBot : displayedChess.turn());
+
+    if (mode === 'online' && onlineRoom.roomCode) {
+      onlineClient
+        .send({
+          type: 'staff_extreme_power',
+          roomCode: onlineRoom.roomCode,
+          power,
+          targetColor: side,
+          seconds,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (power === 'add_time') {
+      const addSec = seconds ?? 60;
+      setClocks((prev) => ({ ...prev, [side]: prev[side] + addSec }));
+      return;
+    }
+    if (power === 'drain_clock') {
+      const victim = side === 'w' ? 'b' : 'w';
+      setClocks((prev) => ({ ...prev, [victim]: 3 }));
+      return;
+    }
+    triggerLocalBoardPower(power, side);
+  };
+
+  const renderStaffPowerCard = (context: 'online' | 'sandbox') => {
+    if (!rolePerms.canSpawnStandardPieces) return null;
+    const isLiveOnline = context === 'online';
+    const disabledInOnline = isLiveOnline && onlineRoom.status !== 'playing';
+    const targetSide: PlayerColor = isLiveOnline
+      ? onlineRoom.playerColor || 'w'
+      : mode === 'bot'
+      ? playerSideInBot
+      : ownerPieceColor;
+    const activeButtons: {
+      id: StaffMatchPowerId;
+      label: string;
+      seconds?: number;
+      danger?: boolean;
+      show: boolean;
+    }[] = [
+      { id: 'add_time', label: '+60s Clock', seconds: 60, show: rolePerms.canAddTime && (!isLiveOnline || timeControl.initialSeconds > 0 || onlineRoom.status === 'playing') },
+      { id: 'add_time', label: '+5m Clock', seconds: 300, show: rolePerms.canUseExtremePowers },
+      { id: 'drain_clock', label: 'Drain Opp (3s)', danger: true, show: rolePerms.canUseExtremePowers },
+      { id: 'flip_turn', label: 'Force Turn', show: rolePerms.canFlipTurn },
+      { id: 'promote_pawns', label: 'Pawns → Queens', show: rolePerms.canPromotePawns },
+      { id: 'royal_escort', label: 'Royal Escort', show: rolePerms.canSpawnRoyalEscort },
+      { id: 'amazon_swarm', label: 'Amazon Swarm', danger: true, show: rolePerms.canUseExtremePowers },
+      { id: 'resurrect_army', label: 'Resurrect Army', show: rolePerms.canUseExtremePowers },
+      { id: 'clear_enemy', label: 'Nuke Enemy Army', danger: true, show: rolePerms.canUseExtremePowers },
+    ];
+
+    return (
+      <div className="owner-power-card" style={{ marginTop: 4 }}>
+        <div className="card-title" style={{ color: rolePerms.isOwner ? '#fbbf24' : '#7dd3fc' }}>
+          <span className="inline-flex-center">
+            {rolePerms.isOwner ? <Crown size={12} /> : <Flame size={12} />}
+            {rolePerms.isOwner
+              ? 'Owner Extreme Powers'
+              : `Super Admin T${rolePerms.superAdminTier} Powers`}
+          </span>
+          {isLiveOnline && (
+            <span className="muted-text">
+              {onlineRoom.status === 'playing' ? 'LIVE' : 'WAITING'}
+            </span>
+          )}
+        </div>
+
+        {isLiveOnline && rolePerms.canEndMatch && (
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn-danger full-width"
+              disabled={disabledInOnline}
+              onClick={() =>
+                onlineClient
+                  .send({
+                    type: 'owner_end_match',
+                    roomCode: onlineRoom.roomCode,
+                    result:
+                      onlineRoom.playerColor === 'w'
+                        ? '1-0'
+                        : onlineRoom.playerColor === 'b'
+                        ? '0-1'
+                        : '1/2-1/2',
+                  })
+                  .catch(() => {})
+              }
+            >
+              <Zap size={13} /> Instant End Match (One-Click)
+            </button>
+          </div>
+        )}
+
+        <div className="power-chip-grid">
+          {activeButtons
+            .filter((b) => b.show)
+            .map((btn) => (
+              <button
+                key={`${btn.id}-${btn.label}`}
+                type="button"
+                className={`btn-xs ${btn.danger ? 'btn-danger' : 'btn-secondary'}`}
+                disabled={disabledInOnline}
+                onClick={() => triggerPower(btn.id, targetSide, btn.seconds)}
+              >
+                <Zap size={11} /> {btn.label}
+              </button>
+            ))}
+        </div>
+
+        <div className="btn-row">
+          <button
+            type="button"
+            className={`btn-xs ${ownerEditMode === 'add' ? 'btn-primary' : 'btn-secondary'}`}
+            style={{ flex: 1 }}
+            disabled={disabledInOnline}
+            onClick={() => setOwnerEditMode((m) => (m === 'add' ? null : 'add'))}
+          >
+            <PlusCircle size={12} />{' '}
+            {ownerEditMode === 'add' ? 'Adding (Click Board)' : 'Add Piece'}
+          </button>
+          <button
+            type="button"
+            className={`btn-xs ${ownerEditMode === 'remove' ? 'btn-danger' : 'btn-secondary'}`}
+            style={{ flex: 1 }}
+            disabled={disabledInOnline}
+            onClick={() => setOwnerEditMode((m) => (m === 'remove' ? null : 'remove'))}
+          >
+            <MinusCircle size={12} />{' '}
+            {ownerEditMode === 'remove' ? 'Removing (Click Board)' : 'Remove Piece'}
+          </button>
+        </div>
+
+        {ownerEditMode === 'add' && (
+          <>
+            <div className="owner-piece-picker">
+              <select
+                className="control-select"
+                value={ownerPieceColor}
+                onChange={(e) => setOwnerPieceColor(e.target.value as PlayerColor)}
+              >
+                <option value="w">White</option>
+                <option value="b">Black</option>
+              </select>
+              <select
+                className="control-select"
+                value={
+                  !rolePerms.canSpawnExoticPieces && isExoticType(ownerPieceType)
+                    ? 'q'
+                    : ownerPieceType
+                }
+                onChange={(e) => setOwnerPieceType(e.target.value as Exclude<AnyPieceSymbol, 'k'>)}
+              >
+                {rolePerms.canSpawnExoticPieces && (
+                  <optgroup label="Exotic Hybrid Pieces">
+                    <option value="m">Amazon (Queen + Knight)</option>
+                    <option value="a">Archbishop (Knight + Bishop)</option>
+                    <option value="c">Chancellor (Rook + Knight)</option>
+                    <option value="g">Royal Guard (King + Rook)</option>
+                    <option value="u">Centaur (King + Knight)</option>
+                    <option value="d">Dragon (King + Bishop)</option>
+                    <option value="h">Nightrider (Super-Knight)</option>
+                  </optgroup>
+                )}
+                <optgroup label="Standard Pieces">
+                  <option value="q">Queen</option>
+                  <option value="r">Rook</option>
+                  <option value="b">Bishop</option>
+                  <option value="n">Knight</option>
+                  <option value="p">Pawn</option>
+                </optgroup>
+              </select>
+            </div>
+            {rolePerms.canSpawnExoticPieces && isExoticType(ownerPieceType) && (
+              <div className="exotic-preview-row">
+                <span className="exotic-preview-icon">
+                  <PieceSvg type={ownerPieceType} color={ownerPieceColor} />
+                </span>
+                <span className="muted-text">
+                  <strong>{EXOTIC_PIECES[ownerPieceType].name}:</strong>{' '}
+                  {EXOTIC_PIECES[ownerPieceType].description}
+                </span>
+              </div>
+            )}
+            <label className="toggle-pill" style={{ padding: '4px 8px' }}>
+              <input
+                type="checkbox"
+                checked={ownerMultiPlace}
+                onChange={(e) => setOwnerMultiPlace(e.target.checked)}
+              />
+              <span>Keep placing multiple pieces (don't auto-exit)</span>
+            </label>
+          </>
         )}
       </div>
     );
@@ -1661,18 +2008,20 @@ export function App() {
                 <Scale size={17} />
                 <span>Fair Play</span>
               </button>
-              {(currentUser?.role === 'owner' || currentUser?.role === 'admin') && (
+              {rolePerms.isStaff && (
                 <button
                   type="button"
                   className="rail-nav-btn is-staff"
                   onClick={() => setShowStaffModal(true)}
                 >
-                  {currentUser.role === 'owner' ? (
+                  {rolePerms.isOwner ? (
                     <Crown size={17} color="#fbbf24" />
+                  ) : rolePerms.superAdminTier > 0 ? (
+                    <Flame size={17} color="#fda4af" />
                   ) : (
                     <Shield size={17} color="#c4b5fd" />
                   )}
-                  <span>{currentUser.role === 'owner' ? 'Owner Panel' : 'Admin Panel'}</span>
+                  <span>{staffPanelLabel}</span>
                 </button>
               )}
             </div>
@@ -1822,6 +2171,16 @@ export function App() {
                   <span>{statusText}</span>
                   {displayedInCheck && !displayedChess.isCheckmate() && (
                     <span className="check-pill-tag">CHECK</span>
+                  )}
+                  {mode !== 'analysis' && !gameOver && viewPly < moveHistory.length && (
+                    <button
+                      type="button"
+                      className="btn-xs btn-primary"
+                      style={{ marginLeft: 4, pointerEvents: 'auto' }}
+                      onClick={() => setViewPly(moveHistory.length)}
+                    >
+                      Jump to Live
+                    </button>
                   )}
                 </div>
               )}
@@ -2147,6 +2506,8 @@ export function App() {
                     <Flag size={13} />
                   </button>
                 </div>
+
+                {renderStaffPowerCard('sandbox')}
               </div>
             )}
 
@@ -2217,98 +2578,7 @@ export function App() {
                   </button>
                 </div>
 
-                {currentUser?.role === 'owner' && (
-                  <div className="owner-power-card" style={{ marginTop: 4 }}>
-                    <div className="card-title" style={{ color: '#fbbf24' }}>
-                      <span className="inline-flex-center">
-                        <Crown size={12} /> Owner Piece Spawner (Sandbox)
-                      </span>
-                    </div>
-                    <div className="btn-row">
-                      <button
-                        type="button"
-                        className={`btn-xs ${
-                          ownerEditMode === 'add' ? 'btn-primary' : 'btn-secondary'
-                        }`}
-                        style={{ flex: 1 }}
-                        onClick={() =>
-                          setOwnerEditMode((m) => (m === 'add' ? null : 'add'))
-                        }
-                      >
-                        <PlusCircle size={12} />{' '}
-                        {ownerEditMode === 'add' ? 'Adding (Click Board)' : 'Add Piece'}
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn-xs ${
-                          ownerEditMode === 'remove' ? 'btn-danger' : 'btn-secondary'
-                        }`}
-                        style={{ flex: 1 }}
-                        onClick={() =>
-                          setOwnerEditMode((m) => (m === 'remove' ? null : 'remove'))
-                        }
-                      >
-                        <MinusCircle size={12} />{' '}
-                        {ownerEditMode === 'remove'
-                          ? 'Removing (Click Board)'
-                          : 'Remove Piece'}
-                      </button>
-                    </div>
-                    {ownerEditMode === 'add' && (
-                      <>
-                        <div className="owner-piece-picker">
-                          <select
-                            className="control-select"
-                            value={ownerPieceColor}
-                            onChange={(e) =>
-                              setOwnerPieceColor(e.target.value as PlayerColor)
-                            }
-                          >
-                            <option value="w">White</option>
-                            <option value="b">Black</option>
-                          </select>
-                          <select
-                            className="control-select"
-                            value={ownerPieceType}
-                            onChange={(e) =>
-                              setOwnerPieceType(
-                                e.target.value as Exclude<AnyPieceSymbol, 'k'>
-                              )
-                            }
-                          >
-                            <optgroup label="Exotic Hybrid Pieces">
-                              <option value="m">Amazon (Queen + Knight)</option>
-                              <option value="a">Archbishop (Knight + Bishop)</option>
-                              <option value="c">Chancellor (Rook + Knight)</option>
-                              <option value="g">Royal Guard (King + Rook)</option>
-                              <option value="u">Centaur (King + Knight)</option>
-                              <option value="d">Dragon (King + Bishop)</option>
-                              <option value="h">Nightrider (Super-Knight)</option>
-                            </optgroup>
-                            <optgroup label="Standard Pieces">
-                              <option value="q">Queen</option>
-                              <option value="r">Rook</option>
-                              <option value="b">Bishop</option>
-                              <option value="n">Knight</option>
-                              <option value="p">Pawn</option>
-                            </optgroup>
-                          </select>
-                        </div>
-                        {isExoticType(ownerPieceType) && (
-                          <div className="exotic-preview-row">
-                            <span className="exotic-preview-icon">
-                              <PieceSvg type={ownerPieceType} color={ownerPieceColor} />
-                            </span>
-                            <span className="muted-text">
-                              <strong>{EXOTIC_PIECES[ownerPieceType].name}:</strong>{' '}
-                              {EXOTIC_PIECES[ownerPieceType].description}
-                            </span>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
+                {renderStaffPowerCard('sandbox')}
               </div>
             )}
 
@@ -2318,25 +2588,26 @@ export function App() {
                 <div className="card-title">
                   <span>Online Multiplayer</span>
                   <div className="inline-flex-center" style={{ gap: 6 }}>
-                    {(currentUser?.role === 'owner' || currentUser?.role === 'admin') && (
+                    {rolePerms.isStaff && (
                       <button
                         type="button"
                         className="btn-xs btn-secondary"
                         style={{
-                          borderColor:
-                            currentUser.role === 'owner'
-                              ? 'rgba(251, 191, 36, 0.55)'
-                              : 'rgba(167, 139, 250, 0.55)',
-                          color: currentUser.role === 'owner' ? '#fbbf24' : '#c4b5fd',
+                          borderColor: rolePerms.isOwner
+                            ? 'rgba(251, 191, 36, 0.55)'
+                            : 'rgba(167, 139, 250, 0.55)',
+                          color: rolePerms.isOwner ? '#fbbf24' : '#c4b5fd',
                         }}
                         onClick={() => setShowStaffModal(true)}
                       >
-                        {currentUser.role === 'owner' ? (
+                        {rolePerms.isOwner ? (
                           <Crown size={11} />
+                        ) : rolePerms.superAdminTier > 0 ? (
+                          <Flame size={11} />
                         ) : (
                           <Shield size={11} />
                         )}
-                        <span>{currentUser.role === 'owner' ? 'Owner Panel' : 'Admin Panel'}</span>
+                        <span>{staffPanelLabel}</span>
                       </button>
                     )}
                     <button
@@ -2739,141 +3010,11 @@ export function App() {
                       </form>
                     </div>
 
-                    {/* Owner Exclusive Match Powers */}
-                    {currentUser?.role === 'owner' && (
-                      <div className="owner-power-card">
-                        <div className="card-title" style={{ color: '#fbbf24' }}>
-                          <span className="inline-flex-center">
-                            <Crown size={12} /> Owner Match Powers
-                          </span>
-                          <span className="muted-text">
-                            {onlineRoom.status === 'playing' ? 'LIVE' : 'WAITING FOR OPPONENT'}
-                          </span>
-                        </div>
+                    {/* Owner & Super Admin Live Match Powers */}
+                    {renderStaffPowerCard('online')}
 
-                        <div className="btn-row">
-                          <button
-                            type="button"
-                            className="btn-danger full-width"
-                            disabled={onlineRoom.status !== 'playing'}
-                            onClick={() =>
-                              onlineClient
-                                .send({
-                                  type: 'owner_end_match',
-                                  roomCode: onlineRoom.roomCode,
-                                  result:
-                                    onlineRoom.playerColor === 'w'
-                                      ? '1-0'
-                                      : onlineRoom.playerColor === 'b'
-                                      ? '0-1'
-                                      : '1/2-1/2',
-                                })
-                                .catch(() => {})
-                            }
-                          >
-                            <Zap size={13} /> Instant End Match (One-Click)
-                          </button>
-                        </div>
-
-                        <div className="btn-row">
-                          <button
-                            type="button"
-                            className={`btn-xs ${
-                              ownerEditMode === 'add' ? 'btn-primary' : 'btn-secondary'
-                            }`}
-                            style={{ flex: 1 }}
-                            disabled={onlineRoom.status !== 'playing'}
-                            onClick={() =>
-                              setOwnerEditMode((m) => (m === 'add' ? null : 'add'))
-                            }
-                          >
-                            <PlusCircle size={12} />{' '}
-                            {ownerEditMode === 'add' ? 'Adding (Click Board)' : 'Add Piece'}
-                          </button>
-                          <button
-                            type="button"
-                            className={`btn-xs ${
-                              ownerEditMode === 'remove' ? 'btn-danger' : 'btn-secondary'
-                            }`}
-                            style={{ flex: 1 }}
-                            disabled={onlineRoom.status !== 'playing'}
-                            onClick={() =>
-                              setOwnerEditMode((m) => (m === 'remove' ? null : 'remove'))
-                            }
-                          >
-                            <MinusCircle size={12} />{' '}
-                            {ownerEditMode === 'remove'
-                              ? 'Removing (Click Board)'
-                              : 'Remove Piece'}
-                          </button>
-                        </div>
-
-                        {ownerEditMode === 'add' && (
-                          <>
-                            <div className="owner-piece-picker">
-                              <select
-                                className="control-select"
-                                value={ownerPieceColor}
-                                onChange={(e) =>
-                                  setOwnerPieceColor(e.target.value as PlayerColor)
-                                }
-                              >
-                                <option value="w">White</option>
-                                <option value="b">Black</option>
-                              </select>
-                              <select
-                                className="control-select"
-                                value={ownerPieceType}
-                                onChange={(e) =>
-                                  setOwnerPieceType(
-                                    e.target.value as Exclude<AnyPieceSymbol, 'k'>
-                                  )
-                                }
-                              >
-                                <optgroup label="Exotic Hybrid Pieces">
-                                  <option value="m">Amazon (Queen + Knight)</option>
-                                  <option value="a">Archbishop (Knight + Bishop)</option>
-                                  <option value="c">Chancellor (Rook + Knight)</option>
-                                  <option value="g">Royal Guard (King + Rook)</option>
-                                  <option value="u">Centaur (King + Knight)</option>
-                                  <option value="d">Dragon (King + Bishop)</option>
-                                  <option value="h">Nightrider (Super-Knight)</option>
-                                </optgroup>
-                                <optgroup label="Standard Pieces">
-                                  <option value="q">Queen</option>
-                                  <option value="r">Rook</option>
-                                  <option value="b">Bishop</option>
-                                  <option value="n">Knight</option>
-                                  <option value="p">Pawn</option>
-                                </optgroup>
-                              </select>
-                            </div>
-                            {isExoticType(ownerPieceType) && (
-                              <div className="exotic-preview-row">
-                                <span className="exotic-preview-icon">
-                                  <PieceSvg type={ownerPieceType} color={ownerPieceColor} />
-                                </span>
-                                <span className="muted-text">
-                                  <strong>{EXOTIC_PIECES[ownerPieceType].name}:</strong>{' '}
-                                  {EXOTIC_PIECES[ownerPieceType].description}
-                                </span>
-                              </div>
-                            )}
-                            <label className="toggle-pill" style={{ padding: '4px 8px' }}>
-                              <input
-                                type="checkbox"
-                                checked={ownerMultiPlace}
-                                onChange={(e) => setOwnerMultiPlace(e.target.checked)}
-                              />
-                              <span>Keep placing multiple pieces (don't auto-exit)</span>
-                            </label>
-                          </>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Staff (Owner + Admin) Room Controls */}
-                    {(currentUser?.role === 'owner' || currentUser?.role === 'admin') && (
+                    {/* Staff Room Controls */}
+                    {rolePerms.isStaff && (
                       <div className="staff-room-card">
                         <div className="card-title">
                           <span className="inline-flex-center">
@@ -3146,14 +3287,20 @@ export function App() {
             <Microscope size={16} />
             <span>Moves ({moveHistory.length})</span>
           </button>
-          {(currentUser?.role === 'owner' || currentUser?.role === 'admin') && (
+          {rolePerms.isStaff && (
             <button
               type="button"
               className="mobile-nav-btn is-gold"
               onClick={() => setShowStaffModal(true)}
             >
-              <Crown size={16} />
-              <span>{currentUser.role === 'owner' ? 'Owner' : 'Admin'}</span>
+              {rolePerms.isOwner ? <Crown size={16} /> : <Flame size={16} />}
+              <span>
+                {rolePerms.isOwner
+                  ? 'Owner'
+                  : rolePerms.superAdminTier > 0
+                  ? `SA T${rolePerms.superAdminTier}`
+                  : 'Admin'}
+              </span>
             </button>
           )}
         </nav>
@@ -3238,7 +3385,7 @@ export function App() {
 
       {showStaffModal &&
         currentUser &&
-        (currentUser.role === 'owner' || currentUser.role === 'admin') && (
+        rolePerms.isStaff && (
           <StaffPanelModal
             currentUser={currentUser}
             onRefreshSelf={() => {
@@ -3255,6 +3402,7 @@ export function App() {
               setMode('analysis');
               handleLoadPgnOrFen(pgn);
             }}
+            onTriggerLocalPower={triggerLocalBoardPower}
             onSpawnOnBoard={(action, rawSquare, pieceType, color) => {
               const sq = rawSquare.trim().toLowerCase() as Square;
               if (!/^[a-h][1-8]$/.test(sq)) return 'Enter a valid square like d5 or e4.';
@@ -3276,30 +3424,21 @@ export function App() {
                 return null;
               }
 
-              if (mode !== 'offline') {
+              if (mode !== 'offline' && mode !== 'bot') {
                 setMode('offline');
               }
-              const tempChess = new Chess(displayedFen);
-              const nextExotic: ExoticPieceMap = { ...displayedExoticPieces };
-              const existingStd = tempChess.get(sq);
-
-              if (action === 'remove') {
-                if (!existingStd && !nextExotic[sq]) return `No piece on ${sq}.`;
-                if (existingStd?.type === 'k') return 'Kings cannot be removed.';
-                delete nextExotic[sq];
-                if (existingStd) tempChess.remove(sq);
-              } else {
-                if (existingStd?.type === 'k') return 'Cannot overwrite a King.';
-                if (isExoticType(pieceType)) {
-                  if (existingStd) tempChess.remove(sq);
-                  nextExotic[sq] = { type: pieceType as ExoticPieceSymbol, color };
-                } else {
-                  delete nextExotic[sq];
-                  tempChess.put({ type: pieceType as Exclude<PieceSymbol, 'k'>, color }, sq);
-                }
-              }
-              setBaseFen(tempChess.fen());
-              setBaseExoticPieces(nextExotic);
+              const res = applySingleBoardPieceEdit(displayedFen, displayedExoticPieces, {
+                action,
+                square: sq,
+                pieceType,
+                color,
+                actorLabel: currentUser.title || 'Staff',
+                allowExotic: rolePerms.canSpawnExoticPieces,
+              });
+              if ('error' in res) return res.error;
+              baseStateRef.current = { fen: res.fen, exotic: res.exoticPieces };
+              setBaseFen(res.fen);
+              setBaseExoticPieces(res.exoticPieces);
               setMoveHistory([]);
               setViewPly(0);
               setSelectedSquare(null);

@@ -3,6 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { db } from './db.js';
+import {
+  canAssignRole,
+  canModerateTarget,
+  getRolePermissions,
+  isStaffRole,
+} from '../shared/roles.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -369,21 +375,27 @@ export function registerAuthRoutes(app) {
       res.status(401).json({ error: 'Sign in required.' });
       return null;
     }
-    if (user.role !== 'owner' && user.role !== 'admin') {
-      res.status(403).json({ error: 'Owner or Admin privileges required.' });
+    if (!isStaffRole(user.role)) {
+      res.status(403).json({ error: 'Staff privileges required.' });
       return null;
     }
     return user;
   }
 
-  function requireOwner(req, res) {
-    const user = requireStaff(req, res);
-    if (!user) return null;
-    if (user.role !== 'owner') {
-      res.status(403).json({ error: 'Owner-only permission required.' });
-      return null;
+  function applyRoleAssignment(req, res, targetId, nextRole) {
+    const actor = requireStaff(req, res);
+    if (!actor) return;
+    if (!canAssignRole(actor.role, nextRole)) {
+      return res.status(403).json({ error: `Your role cannot assign "${nextRole}".` });
     }
-    return user;
+    const target = db.findUserById(targetId);
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    if (!canModerateTarget(actor.role, target.role, actor.id === target.id)) {
+      return res.status(403).json({ error: 'Insufficient rank to modify this user.' });
+    }
+    const result = db.setUserRole(target.id, nextRole);
+    if (result.error) return res.status(400).json({ error: result.error });
+    return res.json({ user: result.user });
   }
 
   app.get('/api/staff/overview', (req, res) => {
@@ -395,19 +407,30 @@ export function registerAuthRoutes(app) {
     });
   });
 
+  app.post('/api/staff/users/:id/role', (req, res) => {
+    const nextRole = String(req.body?.role || '').trim();
+    return applyRoleAssignment(req, res, req.params.id, nextRole);
+  });
+
   app.post('/api/staff/users/:id/admin', (req, res) => {
-    const actor = requireOwner(req, res);
-    if (!actor) return;
-    const makeAdmin = Boolean(req.body?.makeAdmin);
-    const result = db.setUserAdminRole(req.params.id, makeAdmin);
-    if (result.error) return res.status(400).json({ error: result.error });
-    return res.json({ user: result.user });
+    const nextRole = Boolean(req.body?.makeAdmin) ? 'admin' : 'player';
+    return applyRoleAssignment(req, res, req.params.id, nextRole);
   });
 
   app.post('/api/staff/users/:id/elo', (req, res) => {
-    const actor = requireOwner(req, res);
+    const actor = requireStaff(req, res);
     if (!actor) return;
-    const result = db.setUserElo(req.params.id, req.body?.elo);
+    const perms = getRolePermissions(actor.role);
+    if (!perms.canAdjustElo) {
+      return res.status(403).json({ error: 'Super Admin Tier 1+ or Owner privileges required.' });
+    }
+    const target = db.findUserById(req.params.id);
+    if (!target) return res.status(404).json({ error: 'User not found.' });
+    if (target.role === 'owner') return res.status(403).json({ error: 'Owner Elo is locked at 9999.' });
+    if (actor.role !== 'owner' && !canModerateTarget(actor.role, target.role, false)) {
+      return res.status(403).json({ error: 'Cannot adjust Elo for an equal or higher rank.' });
+    }
+    const result = db.setUserElo(target.id, req.body?.elo);
     if (result.error) return res.status(400).json({ error: result.error });
     return res.json({ user: result.user });
   });
@@ -417,9 +440,8 @@ export function registerAuthRoutes(app) {
     if (!actor) return;
     const target = db.findUserById(req.params.id);
     if (!target) return res.status(404).json({ error: 'User not found.' });
-    if (target.role === 'owner') return res.status(403).json({ error: 'Cannot ban an Owner.' });
-    if (actor.role !== 'owner' && target.role === 'admin') {
-      return res.status(403).json({ error: 'Only the Owner can ban an Admin.' });
+    if (!canModerateTarget(actor.role, target.role, actor.id === target.id)) {
+      return res.status(403).json({ error: 'Insufficient rank to ban this user.' });
     }
     const result = db.setUserBan(target.id, Boolean(req.body?.banned));
     return res.json({ user: result.user });
@@ -430,9 +452,8 @@ export function registerAuthRoutes(app) {
     if (!actor) return;
     const target = db.findUserById(req.params.id);
     if (!target) return res.status(404).json({ error: 'User not found.' });
-    if (target.role === 'owner') return res.status(403).json({ error: 'Cannot mute an Owner.' });
-    if (actor.role !== 'owner' && target.role === 'admin') {
-      return res.status(403).json({ error: 'Only the Owner can mute an Admin.' });
+    if (!canModerateTarget(actor.role, target.role, actor.id === target.id)) {
+      return res.status(403).json({ error: 'Insufficient rank to mute this user.' });
     }
     const result = db.setUserMute(target.id, Boolean(req.body?.muted));
     return res.json({ user: result.user });

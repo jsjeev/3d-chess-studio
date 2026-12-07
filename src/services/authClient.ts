@@ -112,6 +112,16 @@ export async function fetchStaffOverview(): Promise<{
   return apiFetch('/api/staff/overview');
 }
 
+export async function setUserRoleApi(
+  userId: string,
+  role: import('../../shared/roles').UserRole
+): Promise<{ user: UserProfile }> {
+  return apiFetch(`/api/staff/users/${encodeURIComponent(userId)}/role`, {
+    method: 'POST',
+    body: JSON.stringify({ role }),
+  });
+}
+
 export async function setUserAdminRoleApi(
   userId: string,
   makeAdmin: boolean
@@ -206,6 +216,20 @@ export async function ownerEditRoomBoardApi(
   }
 ) {
   return apiFetch(`/api/staff/rooms/${encodeURIComponent(code)}/edit-board`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function staffTriggerRoomPowerApi(
+  code: string,
+  payload: {
+    power: import('../../shared/extremePowers').StaffMatchPowerId;
+    targetColor?: 'w' | 'b';
+    seconds?: number;
+  }
+) {
+  return apiFetch(`/api/staff/rooms/${encodeURIComponent(code)}/power`, {
     method: 'POST',
     body: JSON.stringify(payload),
   });

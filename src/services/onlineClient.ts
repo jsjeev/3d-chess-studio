@@ -132,11 +132,15 @@ class OnlineClient {
   }
 
   async send(payload: Record<string, unknown>) {
-    await this.connect();
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      const token = getStoredToken();
-      this.ws.send(JSON.stringify({ ...payload, token }));
+    if (this.ws && this.ws.readyState >= WebSocket.CLOSING) {
+      this.ws = null;
     }
+    await this.connect();
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Not connected to multiplayer server.');
+    }
+    const token = getStoredToken();
+    this.ws.send(JSON.stringify({ ...payload, token }));
   }
 
   disconnect() {

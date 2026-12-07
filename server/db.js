@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_ELO, OWNER_MAX_ELO } from './elo.js';
+import { getRoleRank, getRoleTitle, isStaffRole } from '../shared/roles.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,14 +25,27 @@ function normalizeEmail(email) {
   return String(email || '').trim().toLowerCase();
 }
 
+function parseEnvEmailList(val) {
+  return (val || '').split(',').map(normalizeEmail).filter(Boolean);
+}
+
 export function loadRoleLists() {
   const rolesPath = getRolesConfigPath();
-  let fileConfig = { ownerEmails: [], adminEmails: [] };
+  let fileConfig = {
+    ownerEmails: [],
+    superAdmin3Emails: [],
+    superAdmin2Emails: [],
+    superAdmin1Emails: [],
+    adminEmails: [],
+  };
   try {
     if (fs.existsSync(rolesPath)) {
       const parsed = JSON.parse(fs.readFileSync(rolesPath, 'utf8'));
       fileConfig = {
         ownerEmails: Array.isArray(parsed.ownerEmails) ? parsed.ownerEmails : [],
+        superAdmin3Emails: Array.isArray(parsed.superAdmin3Emails) ? parsed.superAdmin3Emails : [],
+        superAdmin2Emails: Array.isArray(parsed.superAdmin2Emails) ? parsed.superAdmin2Emails : [],
+        superAdmin1Emails: Array.isArray(parsed.superAdmin1Emails) ? parsed.superAdmin1Emails : [],
         adminEmails: Array.isArray(parsed.adminEmails) ? parsed.adminEmails : [],
       };
     }
@@ -39,30 +53,30 @@ export function loadRoleLists() {
     // ignore malformed roles config
   }
 
-  const envOwners = (process.env.OWNER_EMAILS || '')
-    .split(',')
-    .map(normalizeEmail)
-    .filter(Boolean);
-  const envAdmins = (process.env.ADMIN_EMAILS || '')
-    .split(',')
-    .map(normalizeEmail)
-    .filter(Boolean);
-
   return {
-    ownerEmails: new Set([...fileConfig.ownerEmails.map(normalizeEmail), ...envOwners]),
-    adminEmails: new Set([...fileConfig.adminEmails.map(normalizeEmail), ...envAdmins]),
+    ownerEmails: new Set([...fileConfig.ownerEmails.map(normalizeEmail), ...parseEnvEmailList(process.env.OWNER_EMAILS)]),
+    superAdmin3Emails: new Set([...fileConfig.superAdmin3Emails.map(normalizeEmail), ...parseEnvEmailList(process.env.SUPER_ADMIN_3_EMAILS)]),
+    superAdmin2Emails: new Set([...fileConfig.superAdmin2Emails.map(normalizeEmail), ...parseEnvEmailList(process.env.SUPER_ADMIN_2_EMAILS)]),
+    superAdmin1Emails: new Set([...fileConfig.superAdmin1Emails.map(normalizeEmail), ...parseEnvEmailList(process.env.SUPER_ADMIN_1_EMAILS)]),
+    adminEmails: new Set([...fileConfig.adminEmails.map(normalizeEmail), ...parseEnvEmailList(process.env.ADMIN_EMAILS)]),
   };
 }
 
 export function resolveRoleForEmail(email) {
   const norm = normalizeEmail(email);
   if (!norm) return { role: 'player', title: null };
-  const { ownerEmails, adminEmails } = loadRoleLists();
-  if (ownerEmails.has(norm)) {
-    return { role: 'owner', title: 'Owner' };
-  }
-  if (adminEmails.has(norm)) {
-    return { role: 'admin', title: 'Admin' };
+  const lists = loadRoleLists();
+  const checks = [
+    ['owner', lists.ownerEmails],
+    ['super_admin_3', lists.superAdmin3Emails],
+    ['super_admin_2', lists.superAdmin2Emails],
+    ['super_admin_1', lists.superAdmin1Emails],
+    ['admin', lists.adminEmails],
+  ];
+  for (const [role, set] of checks) {
+    if (set.has(norm)) {
+      return { role, title: getRoleTitle(role) };
+    }
   }
   return { role: 'player', title: null };
 }
@@ -117,9 +131,9 @@ class JsonDatabase {
       user.role = 'owner';
       user.title = 'Owner';
       dirty = true;
-    } else if (resolved.role === 'admin' && user.role === 'player') {
-      user.role = 'admin';
-      user.title = 'Admin';
+    } else if (getRoleRank(resolved.role) > getRoleRank(user.role)) {
+      user.role = resolved.role;
+      user.title = resolved.title;
       dirty = true;
     }
 
@@ -133,7 +147,7 @@ class JsonDatabase {
         user.fairPlayAccepted = true;
         dirty = true;
       }
-    } else if (user.role === 'admin' && !user.fairPlayAccepted) {
+    } else if (isStaffRole(user.role) && !user.fairPlayAccepted) {
       user.fairPlayAccepted = true;
       dirty = true;
     }
@@ -157,7 +171,7 @@ class JsonDatabase {
       losses: user.losses,
       draws: user.draws,
       ratedGames: user.ratedGames,
-      fairPlayAccepted: user.role === 'owner' || user.role === 'admin' ? true : Boolean(user.fairPlayAccepted),
+      fairPlayAccepted: isStaffRole(user.role) ? true : Boolean(user.fairPlayAccepted),
       banned: Boolean(user.banned),
       muted: Boolean(user.muted),
       createdAt: user.createdAt,
@@ -203,7 +217,7 @@ class JsonDatabase {
     }
 
     const isOwner = role === 'owner';
-    const isAdmin = role === 'admin';
+    const isStaff = isStaffRole(role);
     const initialElo = isOwner ? OWNER_MAX_ELO : DEFAULT_ELO;
 
     const user = {
@@ -221,7 +235,7 @@ class JsonDatabase {
       losses: 0,
       draws: 0,
       ratedGames: 0,
-      fairPlayAccepted: isOwner || isAdmin,
+      fairPlayAccepted: isStaff,
       banned: false,
       muted: false,
       createdAt: now,
@@ -370,45 +384,73 @@ class JsonDatabase {
     return this.data.users.map((u) => this.sanitizeUser(this.syncUserRole(u)));
   }
 
-  setUserAdminRole(targetUserId, makeAdmin) {
+  setUserRole(targetUserId, nextRole) {
     this.ensureLoaded();
     const target = this.findUserById(targetUserId);
     if (!target) return { error: 'User not found.' };
     if (target.role === 'owner') return { error: 'Cannot change an Owner role.' };
 
+    const validRoles = ['player', 'admin', 'super_admin_1', 'super_admin_2', 'super_admin_3'];
+    if (!validRoles.includes(nextRole)) return { error: 'Invalid role.' };
+
     const norm = normalizeEmail(target.email);
     const rolesPath = getRolesConfigPath();
-    let fileConfig = { ownerEmails: [], adminEmails: [] };
+    let fileConfig = {
+      ownerEmails: [],
+      superAdmin3Emails: [],
+      superAdmin2Emails: [],
+      superAdmin1Emails: [],
+      adminEmails: [],
+    };
     try {
       if (fs.existsSync(rolesPath)) {
-        fileConfig = JSON.parse(fs.readFileSync(rolesPath, 'utf8'));
+        fileConfig = { ...fileConfig, ...JSON.parse(fs.readFileSync(rolesPath, 'utf8')) };
       }
     } catch {
       // ignore
     }
-    const owners = Array.isArray(fileConfig.ownerEmails) ? fileConfig.ownerEmails : [];
-    const admins = new Set(
-      (Array.isArray(fileConfig.adminEmails) ? fileConfig.adminEmails : []).map(normalizeEmail)
-    );
 
-    if (makeAdmin) {
-      admins.add(norm);
-      target.role = 'admin';
-      target.title = 'Admin';
+    const toSet = (arr) => new Set((Array.isArray(arr) ? arr : []).map(normalizeEmail));
+    const roleSets = {
+      admin: toSet(fileConfig.adminEmails),
+      super_admin_1: toSet(fileConfig.superAdmin1Emails),
+      super_admin_2: toSet(fileConfig.superAdmin2Emails),
+      super_admin_3: toSet(fileConfig.superAdmin3Emails),
+    };
+    for (const set of Object.values(roleSets)) {
+      set.delete(norm);
+    }
+    if (roleSets[nextRole]) {
+      roleSets[nextRole].add(norm);
+    }
+
+    target.role = nextRole;
+    target.title = getRoleTitle(nextRole);
+    if (isStaffRole(nextRole)) {
       target.fairPlayAccepted = true;
-    } else {
-      admins.delete(norm);
-      target.role = 'player';
-      target.title = null;
     }
 
     fs.writeFileSync(
       rolesPath,
-      JSON.stringify({ ownerEmails: owners, adminEmails: Array.from(admins) }, null, 2),
+      JSON.stringify(
+        {
+          ownerEmails: Array.isArray(fileConfig.ownerEmails) ? fileConfig.ownerEmails : [],
+          superAdmin3Emails: Array.from(roleSets.super_admin_3),
+          superAdmin2Emails: Array.from(roleSets.super_admin_2),
+          superAdmin1Emails: Array.from(roleSets.super_admin_1),
+          adminEmails: Array.from(roleSets.admin),
+        },
+        null,
+        2
+      ),
       'utf8'
     );
     this.save();
     return { user: this.sanitizeUser(target) };
+  }
+
+  setUserAdminRole(targetUserId, makeAdmin) {
+    return this.setUserRole(targetUserId, makeAdmin ? 'admin' : 'player');
   }
 
   setUserBan(targetUserId, banned) {

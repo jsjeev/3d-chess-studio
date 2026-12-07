@@ -10,11 +10,17 @@ import { db } from './db.js';
 import { calculateEloUpdate } from './elo.js';
 import { getAuthenticatedUser, registerAuthRoutes, verifySessionToken } from './auth.js';
 import {
-  EXOTIC_PIECES,
-  EXOTIC_SYMBOLS,
-  STANDARD_SYMBOLS,
   applyHybridMove,
 } from '../shared/fairyPieces.js';
+import {
+  canModerateTarget,
+  getRolePermissions,
+  isStaffRole,
+} from '../shared/roles.js';
+import {
+  applyExtremeBoardPower,
+  applySingleBoardPieceEdit,
+} from '../shared/extremePowers.js';
 
 loadEnvFile();
 
@@ -77,10 +83,7 @@ function resolveSocketIdentity(ws, msg) {
           elo: user.elo,
           role: user.role,
           title: user.title,
-          fairPlayAccepted:
-            user.role === 'owner' || user.role === 'admin'
-              ? true
-              : Boolean(user.fairPlayAccepted),
+          fairPlayAccepted: isStaffRole(user.role) ? true : Boolean(user.fairPlayAccepted),
           banned: Boolean(user.banned),
           muted: Boolean(user.muted),
           isGuest: false,
@@ -243,10 +246,7 @@ function updateActiveClock(room) {
   if (room.status !== 'playing') return false;
 
   const hasStaff =
-    room.players.w?.role === 'owner' ||
-    room.players.w?.role === 'admin' ||
-    room.players.b?.role === 'owner' ||
-    room.players.b?.role === 'admin';
+    isStaffRole(room.players.w?.role) || isStaffRole(room.players.b?.role);
 
   // Fair play opening abort check if < 2 plies after OPENING_ABORT_MS (staff exempt)
   const plies = room.totalPlies ?? room.chess.history().length;
@@ -330,11 +330,9 @@ app.get('/api/health', (_req, res) => {
 function kickSeatFromRoom(room, seat, actor) {
   const target = room.players[seat];
   if (!target) return { error: 'Seat is empty.' };
-  if (target.role === 'owner' && actor.role !== 'owner') {
-    return { error: 'Only the Owner can kick an Owner.' };
-  }
-  if (target.role === 'admin' && actor.role !== 'owner' && target.userId !== actor.id) {
-    return { error: 'Only the Owner can kick an Admin.' };
+  const isSelf = Boolean(target.userId && actor.id && target.userId === actor.id);
+  if (!isSelf && !canModerateTarget(actor.role, target.role, false)) {
+    return { error: `Insufficient rank to kick ${target.title || target.name}.` };
   }
 
   const kickedWs = target.ws;
@@ -400,10 +398,104 @@ function addPlayerToRoom(room, identifier, preferredSeat) {
   return { ok: true, seat, username: user.username };
 }
 
+const POWER_MIN_RANK_CHECK = {
+  add_time: (p) => p.canAddTime,
+  flip_turn: (p) => p.canFlipTurn,
+  promote_pawns: (p) => p.canPromotePawns,
+  royal_escort: (p) => p.canSpawnRoyalEscort,
+  drain_clock: (p) => p.canUseExtremePowers,
+  amazon_swarm: (p) => p.canUseExtremePowers,
+  clear_enemy: (p) => p.canUseExtremePowers,
+  resurrect_army: (p) => p.canUseExtremePowers,
+};
+
+function executeRoomBoardEdit(room, actor, { action, square, pieceType, color }) {
+  const perms = getRolePermissions(actor.role);
+  if (!perms.canSpawnStandardPieces) {
+    return { status: 403, error: 'Super Admin Tier 1+ or Owner privileges required to edit pieces.' };
+  }
+  if (room.status !== 'playing') {
+    return { status: 400, error: 'Board edits are only allowed during a live match.' };
+  }
+  const actorLabel = actor.title || 'Staff';
+  const result = applySingleBoardPieceEdit(room.chess.fen(), room.exoticPieces, {
+    action,
+    square: String(square || '').toLowerCase(),
+    pieceType,
+    color,
+    actorLabel,
+    allowExotic: perms.canSpawnExoticPieces,
+  });
+  if (result.error) {
+    const status = result.error.includes('Tier 2+') ? 403 : 400;
+    return { status, error: result.error };
+  }
+  room.chess = new Chess(result.fen);
+  room.exoticPieces = result.exoticPieces;
+  broadcastRoomState(room, 'board_edited', { editNotice: result.notice });
+  return { ok: true, fen: room.chess.fen(), exoticPieces: room.exoticPieces, notice: result.notice };
+}
+
+function executeRoomExtremePower(room, actor, { power, targetColor, seconds }) {
+  const perms = getRolePermissions(actor.role);
+  const check = POWER_MIN_RANK_CHECK[power];
+  if (!check) {
+    return { status: 400, error: `Unknown power "${power}".` };
+  }
+  if (!check(perms)) {
+    return { status: 403, error: 'Your staff tier does not unlock this power.' };
+  }
+  if (room.status !== 'playing') {
+    return { status: 400, error: 'Match powers can only be triggered during a live match.' };
+  }
+  const actorLabel = actor.title || 'Staff';
+  const side = targetColor === 'b' ? 'b' : 'w';
+
+  if (power === 'add_time') {
+    const rawSec = Number(seconds || 60);
+    const addSec = perms.isOwner ? Math.max(15, Math.min(600, rawSec)) : Math.max(15, Math.min(180, rawSec));
+    if (!room.timeControl || room.timeControl.initialSeconds <= 0) {
+      room.timeControl = { id: 'custom-power', label: 'Staff Timed', initialSeconds: 300, incrementSeconds: 0 };
+      room.clocks = { w: 300, b: 300 };
+    }
+    room.clocks[side] = Math.min(3600, (room.clocks[side] || 0) + addSec);
+    room.lastTickAt = Date.now();
+    const editNotice = `${actorLabel} added +${addSec}s to ${side === 'w' ? 'White' : 'Black'}'s clock!`;
+    broadcastRoomState(room, 'board_edited', { editNotice });
+    return { ok: true, notice: editNotice };
+  }
+
+  if (power === 'drain_clock') {
+    const victim = targetColor === 'w' || targetColor === 'b' ? (targetColor === 'w' ? 'b' : 'w') : (room.chess.turn() === 'w' ? 'b' : 'w');
+    if (!room.timeControl || room.timeControl.initialSeconds <= 0) {
+      room.timeControl = { id: 'owner-blitz', label: 'Owner Blitz', initialSeconds: 300, incrementSeconds: 0 };
+      room.clocks = { w: 300, b: 300 };
+    }
+    room.clocks[victim] = 3;
+    room.lastTickAt = Date.now();
+    const editNotice = `${actorLabel} drained ${victim === 'w' ? 'White' : 'Black'}'s clock to 0:03!`;
+    broadcastRoomState(room, 'board_edited', { editNotice });
+    return { ok: true, notice: editNotice };
+  }
+
+  const boardRes = applyExtremeBoardPower(room.chess.fen(), room.exoticPieces, {
+    power,
+    targetColor: side,
+    actorLabel,
+  });
+  if (boardRes.error) {
+    return { status: 400, error: boardRes.error };
+  }
+  room.chess = new Chess(boardRes.fen);
+  room.exoticPieces = boardRes.exoticPieces;
+  broadcastRoomState(room, 'board_edited', { editNotice: boardRes.notice });
+  return { ok: true, fen: room.chess.fen(), exoticPieces: room.exoticPieces, notice: boardRes.notice };
+}
+
 app.get('/api/staff/rooms', (req, res) => {
   const actor = getAuthenticatedUser(req);
-  if (!actor || (actor.role !== 'owner' && actor.role !== 'admin')) {
-    return res.status(403).json({ error: 'Owner or Admin privileges required.' });
+  if (!actor || !isStaffRole(actor.role)) {
+    return res.status(403).json({ error: 'Staff privileges required.' });
   }
   const list = Array.from(rooms.values()).map((r) => ({
     code: r.code,
@@ -420,8 +512,8 @@ app.get('/api/staff/rooms', (req, res) => {
 
 app.post('/api/staff/rooms/:code/kick', (req, res) => {
   const actor = getAuthenticatedUser(req);
-  if (!actor || (actor.role !== 'owner' && actor.role !== 'admin')) {
-    return res.status(403).json({ error: 'Owner or Admin privileges required.' });
+  if (!actor || !isStaffRole(actor.role)) {
+    return res.status(403).json({ error: 'Staff privileges required.' });
   }
   const room = rooms.get(String(req.params.code || '').toUpperCase());
   if (!room) return res.status(404).json({ error: 'Room not found.' });
@@ -433,8 +525,8 @@ app.post('/api/staff/rooms/:code/kick', (req, res) => {
 
 app.post('/api/staff/rooms/:code/add-player', (req, res) => {
   const actor = getAuthenticatedUser(req);
-  if (!actor || (actor.role !== 'owner' && actor.role !== 'admin')) {
-    return res.status(403).json({ error: 'Owner or Admin privileges required.' });
+  if (!actor || !isStaffRole(actor.role)) {
+    return res.status(403).json({ error: 'Staff privileges required.' });
   }
   const room = rooms.get(String(req.params.code || '').toUpperCase());
   if (!room) return res.status(404).json({ error: 'Room not found.' });
@@ -445,8 +537,8 @@ app.post('/api/staff/rooms/:code/add-player', (req, res) => {
 
 app.post('/api/staff/rooms/:code/end', (req, res) => {
   const actor = getAuthenticatedUser(req);
-  if (!actor || actor.role !== 'owner') {
-    return res.status(403).json({ error: 'Only the Owner can instantly end matches.' });
+  if (!actor || !getRolePermissions(actor.role).canEndMatch) {
+    return res.status(403).json({ error: 'Super Admin Tier 3 or Owner privileges required.' });
   }
   const room = rooms.get(String(req.params.code || '').toUpperCase());
   if (!room) return res.status(404).json({ error: 'Room not found.' });
@@ -454,61 +546,32 @@ app.post('/api/staff/rooms/:code/end', (req, res) => {
     ? req.body.result
     : '1/2-1/2';
   room.forceRatedOnEnd = false;
-  finalizeGame(room, resCode, 'Match ended instantly by Owner');
+  finalizeGame(room, resCode, `Match ended instantly by ${actor.title || 'Staff'}`);
   return res.json({ ok: true });
 });
 
 app.post('/api/staff/rooms/:code/edit-board', (req, res) => {
   const actor = getAuthenticatedUser(req);
-  if (!actor || actor.role !== 'owner') {
-    return res.status(403).json({ error: 'Only the Owner can add or remove pieces.' });
+  if (!actor || !isStaffRole(actor.role)) {
+    return res.status(403).json({ error: 'Staff privileges required.' });
   }
   const room = rooms.get(String(req.params.code || '').toUpperCase());
   if (!room) return res.status(404).json({ error: 'Room not found.' });
-  if (room.status !== 'playing') {
-    return res.status(400).json({ error: 'Board edits are only allowed during a live match.' });
-  }
-  const square = String(req.body?.square || '').toLowerCase();
-  if (!/^[a-h][1-8]$/.test(square)) {
-    return res.status(400).json({ error: 'Invalid square (use a1–h8).' });
-  }
-  if (!room.exoticPieces) room.exoticPieces = {};
-  const existingStd = room.chess.get(square);
-  const existingExotic = room.exoticPieces[square] || null;
-  let editNotice = '';
+  const result = executeRoomBoardEdit(room, actor, req.body || {});
+  if (result.error) return res.status(result.status || 400).json({ error: result.error });
+  return res.json(result);
+});
 
-  if (req.body?.action === 'remove') {
-    if (!existingStd && !existingExotic) {
-      return res.status(400).json({ error: `No piece on ${square}.` });
-    }
-    if (existingStd?.type === 'k') {
-      return res.status(400).json({ error: 'Kings cannot be removed.' });
-    }
-    if (existingExotic) delete room.exoticPieces[square];
-    if (existingStd) room.chess.remove(square);
-    editNotice = `Owner removed piece from ${square}`;
-  } else {
-    const pieceType = String(req.body?.pieceType || 'm').toLowerCase();
-    const pieceColor = req.body?.color === 'b' ? 'b' : 'w';
-    if (existingStd?.type === 'k') {
-      return res.status(400).json({ error: 'Cannot overwrite a King.' });
-    }
-    if (EXOTIC_SYMBOLS.has(pieceType)) {
-      if (existingStd) room.chess.remove(square);
-      room.exoticPieces[square] = { type: pieceType, color: pieceColor };
-      const info = EXOTIC_PIECES[pieceType];
-      editNotice = `Owner spawned ${pieceColor === 'w' ? 'White' : 'Black'} ${info.name} (${info.combo}) on ${square}`;
-    } else if (STANDARD_SYMBOLS.has(pieceType) && pieceType !== 'k') {
-      delete room.exoticPieces[square];
-      room.chess.put({ type: pieceType, color: pieceColor }, square);
-      editNotice = `Owner placed ${pieceColor === 'w' ? 'White' : 'Black'} ${pieceType.toUpperCase()} on ${square}`;
-    } else {
-      return res.status(400).json({ error: 'Unsupported piece type.' });
-    }
+app.post('/api/staff/rooms/:code/power', (req, res) => {
+  const actor = getAuthenticatedUser(req);
+  if (!actor || !isStaffRole(actor.role)) {
+    return res.status(403).json({ error: 'Staff privileges required.' });
   }
-
-  broadcastRoomState(room, 'board_edited', { editNotice });
-  return res.json({ ok: true, fen: room.chess.fen(), exoticPieces: room.exoticPieces });
+  const room = rooms.get(String(req.params.code || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'Room not found.' });
+  const result = executeRoomExtremePower(room, actor, req.body || {});
+  if (result.error) return res.status(result.status || 400).json({ error: result.error });
+  return res.json(result);
 });
 
 if (fs.existsSync(DIST_DIR)) {
@@ -779,67 +842,32 @@ wss.on('connection', (ws, req) => {
     const callerIdentity = resolveSocketIdentity(ws, msg);
 
     if (type === 'owner_edit_board') {
-      if (callerIdentity.role !== 'owner') {
-        sendJson(ws, { type: 'error', message: 'Only the Owner can add or remove pieces.' });
-        return;
-      }
-      if (room.status !== 'playing') {
-        sendJson(ws, { type: 'error', message: 'Board edits are only allowed during a live match.' });
-        return;
-      }
-      const square = String(msg.square || '').toLowerCase();
-      if (!/^[a-h][1-8]$/.test(square)) {
-        sendJson(ws, { type: 'error', message: 'Invalid square coordinate.' });
-        return;
-      }
-      if (!room.exoticPieces) room.exoticPieces = {};
-      const existingStd = room.chess.get(square);
-      const existingExotic = room.exoticPieces[square] || null;
-      let editNotice = '';
+      const res = executeRoomBoardEdit(
+        room,
+        { id: callerIdentity.userId, role: callerIdentity.role, title: callerIdentity.title },
+        msg
+      );
+      if (res.error) sendJson(ws, { type: 'error', message: res.error });
+      return;
+    }
 
-      if (msg.action === 'remove') {
-        if (!existingStd && !existingExotic) {
-          sendJson(ws, { type: 'error', message: `No piece on ${square}.` });
-          return;
-        }
-        if (existingStd?.type === 'k') {
-          sendJson(ws, { type: 'error', message: 'Kings cannot be removed from the board.' });
-          return;
-        }
-        if (existingExotic) delete room.exoticPieces[square];
-        if (existingStd) room.chess.remove(square);
-        editNotice = `Owner removed piece from ${square}`;
-      } else if (msg.action === 'add') {
-        const pieceType = String(msg.pieceType || 'q').toLowerCase();
-        const pieceColor = msg.color === 'b' ? 'b' : 'w';
-        if (existingStd?.type === 'k') {
-          sendJson(ws, { type: 'error', message: 'Cannot overwrite a King.' });
-          return;
-        }
-        if (EXOTIC_SYMBOLS.has(pieceType)) {
-          if (existingStd) room.chess.remove(square);
-          room.exoticPieces[square] = { type: pieceType, color: pieceColor };
-          const info = EXOTIC_PIECES[pieceType];
-          editNotice = `Owner spawned ${pieceColor === 'w' ? 'White' : 'Black'} ${info.name} (${info.combo}) on ${square}`;
-        } else if (STANDARD_SYMBOLS.has(pieceType) && pieceType !== 'k') {
-          delete room.exoticPieces[square];
-          room.chess.put({ type: pieceType, color: pieceColor }, square);
-          editNotice = `Owner placed ${pieceColor === 'w' ? 'White' : 'Black'} ${pieceType.toUpperCase()} on ${square}`;
-        } else {
-          sendJson(ws, { type: 'error', message: 'Unsupported piece type.' });
-          return;
-        }
-      } else {
-        return;
-      }
-
-      broadcastRoomState(room, 'board_edited', { editNotice });
+    if (type === 'staff_extreme_power') {
+      const targetColor =
+        msg.targetColor === 'w' || msg.targetColor === 'b'
+          ? msg.targetColor
+          : senderColor || room.chess.turn();
+      const res = executeRoomExtremePower(
+        room,
+        { id: callerIdentity.userId, role: callerIdentity.role, title: callerIdentity.title },
+        { power: msg.power, targetColor, seconds: msg.seconds }
+      );
+      if (res.error) sendJson(ws, { type: 'error', message: res.error });
       return;
     }
 
     if (type === 'owner_end_match') {
-      if (callerIdentity.role !== 'owner') {
-        sendJson(ws, { type: 'error', message: 'Only the Owner can instantly end matches.' });
+      if (!getRolePermissions(callerIdentity.role).canEndMatch) {
+        sendJson(ws, { type: 'error', message: 'Super Admin Tier 3 or Owner privileges required.' });
         return;
       }
       if (room.status !== 'playing') return;
@@ -848,13 +876,13 @@ wss.on('connection', (ws, req) => {
         resCode = senderColor === 'w' ? '1-0' : senderColor === 'b' ? '0-1' : '1/2-1/2';
       }
       room.forceRatedOnEnd = Boolean(msg.applyElo);
-      finalizeGame(room, resCode, 'Match ended instantly by Owner');
+      finalizeGame(room, resCode, `Match ended instantly by ${callerIdentity.title || 'Staff'}`);
       return;
     }
 
     if (type === 'staff_kick_player') {
-      if (callerIdentity.role !== 'owner' && callerIdentity.role !== 'admin') {
-        sendJson(ws, { type: 'error', message: 'Owner or Admin privileges required.' });
+      if (!isStaffRole(callerIdentity.role)) {
+        sendJson(ws, { type: 'error', message: 'Staff privileges required.' });
         return;
       }
       const seat = msg.seat === 'b' ? 'b' : 'w';
@@ -869,8 +897,8 @@ wss.on('connection', (ws, req) => {
     }
 
     if (type === 'staff_add_player') {
-      if (callerIdentity.role !== 'owner' && callerIdentity.role !== 'admin') {
-        sendJson(ws, { type: 'error', message: 'Owner or Admin privileges required.' });
+      if (!isStaffRole(callerIdentity.role)) {
+        sendJson(ws, { type: 'error', message: 'Staff privileges required.' });
         return;
       }
       const res = addPlayerToRoom(room, msg.identifier, msg.seat);
@@ -983,7 +1011,7 @@ wss.on('connection', (ws, req) => {
 
     if (type === 'chat_message') {
       const sender = room.players[senderColor];
-      const isStaff = sender?.role === 'owner' || sender?.role === 'admin';
+      const isStaff = isStaffRole(sender?.role);
       if (!isStaff && sender?.muted) {
         sendJson(ws, { type: 'error', message: 'You are muted and cannot send chat messages.' });
         return;

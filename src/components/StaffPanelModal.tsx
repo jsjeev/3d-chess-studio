@@ -3,17 +3,19 @@ import {
   Ban,
   Crown,
   DoorOpen,
+  Flame,
   Microscope,
   MinusCircle,
   PlusCircle,
   RefreshCw,
   Shield,
-  ShieldCheck,
+  ShieldAlert,
   Sparkles,
   UserMinus,
   UserPlus,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   AnyPieceSymbol,
@@ -21,6 +23,14 @@ import {
   ExoticPieceSymbol,
   isExoticType,
 } from '../../shared/fairyPieces';
+import { ExtremeBoardPowerId, StaffMatchPowerId } from '../../shared/extremePowers';
+import {
+  ASSIGNABLE_ROLES,
+  canAssignRole,
+  canModerateTarget,
+  getRolePermissions,
+  ROLE_TITLES,
+} from '../../shared/roles';
 import {
   addRoomPlayerApi,
   fetchStaffOverview,
@@ -29,16 +39,18 @@ import {
   ownerEditRoomBoardApi,
   ownerEndRoomApi,
   resolveReportApi,
-  setUserAdminRoleApi,
   setUserBanApi,
   setUserEloApi,
   setUserMuteApi,
+  setUserRoleApi,
+  staffTriggerRoomPowerApi,
 } from '../services/authClient';
 import {
   FairPlayReport,
   PlayerColor,
   StaffRoomSummary,
   UserProfile,
+  UserRole,
 } from '../types/chess';
 import { PieceSvg } from './PieceSvg';
 import { RoleBadge } from './RoleBadge';
@@ -52,6 +64,10 @@ interface StaffPanelModalProps {
     square: string,
     pieceType: Exclude<AnyPieceSymbol, 'k'>,
     color: PlayerColor
+  ) => string | null;
+  onTriggerLocalPower: (
+    power: ExtremeBoardPowerId,
+    targetColor: PlayerColor
   ) => string | null;
   onEnableClickToPlace: (
     pieceType: Exclude<AnyPieceSymbol, 'k'>,
@@ -80,10 +96,13 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
   onRefreshSelf,
   onLoadPgnInAnalysis,
   onSpawnOnBoard,
+  onTriggerLocalPower,
   onEnableClickToPlace,
   onClose,
 }) => {
-  const isOwner = currentUser.role === 'owner';
+  const perms = getRolePermissions(currentUser.role);
+  const isOwner = perms.isOwner;
+  const tier = perms.superAdminTier;
   const [tab, setTab] = useState<'users' | 'rooms' | 'pieces' | 'reports'>('users');
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [reports, setReports] = useState<FairPlayReport[]>([]);
@@ -94,8 +113,10 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
   const [eloEdits, setEloEdits] = useState<Record<string, string>>({});
   const [addTargetByRoom, setAddTargetByRoom] = useState<Record<string, string>>({});
 
-  // Piece Spawner inside Owner Panel
-  const [pieceType, setPieceType] = useState<Exclude<AnyPieceSymbol, 'k'>>('m');
+  // Piece Spawner inside Staff Panel
+  const [pieceType, setPieceType] = useState<Exclude<AnyPieceSymbol, 'k'>>(
+    perms.canSpawnExoticPieces ? 'm' : 'q'
+  );
   const [pieceColor, setPieceColor] = useState<PlayerColor>('w');
   const [targetSquare, setTargetSquare] = useState('d5');
   const [selectedRoomCode, setSelectedRoomCode] = useState<string>('');
@@ -147,9 +168,23 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
       >
         <div className="dialog-header">
           <div className="inline-flex-center" style={{ gap: 8 }}>
-            {isOwner ? <Crown size={18} color="#fbbf24" /> : <Shield size={18} color="#c4b5fd" />}
+            {isOwner ? (
+              <Crown size={18} color="#fbbf24" />
+            ) : tier === 3 ? (
+              <Flame size={18} color="#fb7185" />
+            ) : tier === 2 ? (
+              <Zap size={18} color="#38bdf8" />
+            ) : tier === 1 ? (
+              <ShieldAlert size={18} color="#a78bfa" />
+            ) : (
+              <Shield size={18} color="#c4b5fd" />
+            )}
             <h3 style={{ margin: 0 }}>
-              {isOwner ? 'Owner Command Center' : 'Admin Moderation Panel'}
+              {isOwner
+                ? 'Owner Command Center'
+                : tier > 0
+                ? `Super Admin T${tier} Command Center`
+                : 'Admin Moderation Panel'}
             </h3>
             <RoleBadge role={currentUser.role} title={currentUser.title} />
           </div>
@@ -165,13 +200,19 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
 
         <div className="muted-text">
           {isOwner
-            ? 'Owner Powers: Elo 9999 • Exempt from Fair Play • Promote Admins • Spawn Exotic/Standard Pieces • Instant End Match • Kick/Add/Mute/Ban.'
-            : 'Admin Powers: Exempt from Fair Play • Kick/Add Players in Rooms • Mute/Ban Regular Players • Review Fair Play Reports.'}
+            ? 'Extreme Owner Powers: Elo 9999 • Promote Super Admins T1-T3 & Admins • Amazon Swarm • Clear Enemy • Resurrect Army • Drain Clock • Exotic Pieces • Instant Match End.'
+            : tier === 3
+            ? 'Super Admin T3 Powers: Promote Admins • Instant End Match • Pawns to Queens • Royal Escort • Force Turn • Spawn Exotic Pieces • +Time • Adjust Elo & Moderate T1/T2.'
+            : tier === 2
+            ? 'Super Admin T2 Powers: Promote Admins • Spawn Exotic & Standard Pieces • Force Turn • +Time • Adjust Elo & Moderate T1/Admin/Players.'
+            : tier === 1
+            ? 'Super Admin T1 Powers: Spawn Standard Pieces • +Time Warp • Adjust Regular Elo • Mute/Ban/Kick Admins & Players.'
+            : 'Admin Powers: Fair Play Exempt • Kick/Add Players in Rooms • Mute/Ban Regular Players • Review Reports.'}
         </div>
 
         <div
           className="subtab-row"
-          style={{ gridTemplateColumns: isOwner ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)' }}
+          style={{ gridTemplateColumns: perms.canSpawnStandardPieces ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)' }}
         >
           <button
             type="button"
@@ -187,13 +228,13 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
           >
             Live Rooms ({rooms.length})
           </button>
-          {isOwner && (
+          {perms.canSpawnStandardPieces && (
             <button
               type="button"
               className={`subtab-btn ${tab === 'pieces' ? 'is-active' : ''}`}
               onClick={() => setTab('pieces')}
             >
-              <Sparkles size={12} /> Add Pieces
+              <Sparkles size={12} /> Pieces & Powers
             </button>
           )}
           <button
@@ -218,8 +259,18 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                   <div className="empty-state">No registered users yet.</div>
                 ) : (
                   users.map((u) => {
-                    const canModerate =
-                      u.role !== 'owner' && (isOwner || u.role === 'player');
+                    const canModerate = canModerateTarget(
+                      currentUser.role,
+                      u.role,
+                      currentUser.id === u.id
+                    );
+                    const assignableForActor = ASSIGNABLE_ROLES.filter((r) =>
+                      canAssignRole(currentUser.role, r)
+                    );
+                    const canChangeRole =
+                      canModerate &&
+                      perms.canManageAdmins &&
+                      assignableForActor.length > 0;
                     return (
                       <div key={u.id} className="staff-row-card">
                         <div className="staff-row-top">
@@ -234,24 +285,28 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                         </div>
 
                         <div className="staff-actions-bar">
-                          {isOwner && u.role !== 'owner' && (
-                            <button
-                              type="button"
-                              className={`btn-xs ${
-                                u.role === 'admin' ? 'btn-danger' : 'btn-primary'
-                              }`}
-                              onClick={() =>
-                                handleAction(() =>
-                                  setUserAdminRoleApi(u.id, u.role !== 'admin')
-                                )
-                              }
+                          {canChangeRole && (
+                            <select
+                              className="control-select"
+                              style={{ width: 'auto', minWidth: 138, padding: '4px 8px', fontSize: 11 }}
+                              value={u.role}
+                              onChange={(e) => {
+                                const nextRole = e.target.value as UserRole;
+                                handleAction(() => setUserRoleApi(u.id, nextRole));
+                              }}
                             >
-                              <ShieldCheck size={12} />{' '}
-                              {u.role === 'admin' ? 'Remove Admin' : 'Make Admin'}
-                            </button>
+                              {assignableForActor.map((r) => (
+                                <option key={r} value={r}>
+                                  {ROLE_TITLES[r] || 'Player'}
+                                </option>
+                              ))}
+                              {!assignableForActor.includes(u.role as Exclude<UserRole, 'owner'>) && (
+                                <option value={u.role}>{ROLE_TITLES[u.role] || u.role}</option>
+                              )}
+                            </select>
                           )}
 
-                          {isOwner && u.role !== 'owner' && (
+                          {perms.canAdjustElo && canModerate && (
                             <div className="inline-flex-center" style={{ gap: 4 }}>
                               <input
                                 type="number"
@@ -326,7 +381,7 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                             {r.rated ? 'Rated' : 'Casual'} • {r.plies} plies
                           </span>
                         </div>
-                        {isOwner && r.status === 'playing' && (
+                        {perms.canEndMatch && r.status === 'playing' && (
                           <div className="inline-flex-center" style={{ gap: 4 }}>
                             <button
                               type="button"
@@ -358,6 +413,44 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                           </div>
                         )}
                       </div>
+
+                      {r.status === 'playing' && perms.canAddTime && (
+                        <div className="staff-actions-bar">
+                          {(
+                            [
+                              { id: 'add_time', label: '+60s White', targetColor: 'w', show: perms.canAddTime },
+                              { id: 'add_time', label: '+60s Black', targetColor: 'b', show: perms.canAddTime },
+                              { id: 'flip_turn', label: 'Flip Turn (T2+)', targetColor: 'w', show: perms.canFlipTurn },
+                              { id: 'promote_pawns', label: 'Pawns→Q W (T3+)', targetColor: 'w', show: perms.canPromotePawns },
+                              { id: 'royal_escort', label: 'Escort W (T3+)', targetColor: 'w', show: perms.canSpawnRoyalEscort },
+                              { id: 'amazon_swarm', label: 'Amazon Swarm W', targetColor: 'w', show: perms.canUseExtremePowers },
+                              { id: 'clear_enemy', label: 'Nuke Black Army', targetColor: 'w', show: perms.canUseExtremePowers },
+                            ] as { id: StaffMatchPowerId; label: string; targetColor: 'w' | 'b'; show: boolean }[]
+                          )
+                            .filter((p) => p.show)
+                            .map((p) => (
+                              <button
+                                key={`${p.id}-${p.label}`}
+                                type="button"
+                                className={`btn-xs ${
+                                  p.id === 'clear_enemy' || p.id === 'amazon_swarm'
+                                    ? 'btn-danger'
+                                    : 'btn-secondary'
+                                }`}
+                                onClick={() =>
+                                  handleAction(() =>
+                                    staffTriggerRoomPowerApi(r.code, {
+                                      power: p.id,
+                                      targetColor: p.targetColor,
+                                    })
+                                  )
+                                }
+                              >
+                                <Zap size={10} /> {p.label}
+                              </button>
+                            ))}
+                        </div>
+                      )}
 
                       <div className="staff-seats-row">
                         <div className="seat-pill">
@@ -420,11 +513,13 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
               </div>
             )}
 
-            {tab === 'pieces' && isOwner && (
+            {tab === 'pieces' && perms.canSpawnStandardPieces && (
               <div className="staff-scroll-list">
                 <div className="staff-row-card">
                   <div className="card-title" style={{ color: '#fbbf24' }}>
-                    <span>Choose Piece (Exotic & Standard)</span>
+                    <span>
+                      Choose Piece ({perms.canSpawnExoticPieces ? 'Exotic & Standard' : 'Standard — T1'})
+                    </span>
                     <div className="segmented-3" style={{ gridTemplateColumns: '1fr 1fr', width: 140 }}>
                       <button
                         type="button"
@@ -444,7 +539,9 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                   </div>
 
                   <div className="piece-palette-grid">
-                    {ALL_SPAWN_OPTIONS.map((opt) => (
+                    {ALL_SPAWN_OPTIONS.filter(
+                      (opt) => opt.group === 'standard' || perms.canSpawnExoticPieces
+                    ).map((opt) => (
                       <button
                         key={opt.type}
                         type="button"
@@ -570,6 +667,46 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                         >
                           Spawn in Room
                         </button>
+                      </div>
+                    </>
+                  )}
+
+                  {perms.canFlipTurn && (
+                    <>
+                      <div className="divider-line">
+                        <span>extreme board powers (current local board)</span>
+                      </div>
+                      <div className="staff-actions-bar">
+                        {(
+                          [
+                            { id: 'flip_turn', label: 'Force Turn Flip', show: perms.canFlipTurn },
+                            { id: 'promote_pawns', label: 'Pawns → Queens', show: perms.canPromotePawns },
+                            { id: 'royal_escort', label: 'Royal Escort (G+C)', show: perms.canSpawnRoyalEscort },
+                            { id: 'amazon_swarm', label: 'Amazon Swarm', show: perms.canUseExtremePowers },
+                            { id: 'resurrect_army', label: 'Resurrect Army', show: perms.canUseExtremePowers },
+                            { id: 'clear_enemy', label: 'Clear Enemy Pieces', show: perms.canUseExtremePowers },
+                          ] as { id: ExtremeBoardPowerId; label: string; show: boolean }[]
+                        )
+                          .filter((p) => p.show)
+                          .map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              className={`btn-xs ${
+                                p.id === 'clear_enemy' || p.id === 'amazon_swarm'
+                                  ? 'btn-danger'
+                                  : 'btn-primary'
+                              }`}
+                              onClick={() => {
+                                setError(null);
+                                const err = onTriggerLocalPower(p.id, pieceColor);
+                                if (err) setError(err);
+                                else setNotice(`Activated ${p.label} for ${pieceColor === 'w' ? 'White' : 'Black'}!`);
+                              }}
+                            >
+                              <Zap size={11} /> {p.label}
+                            </button>
+                          ))}
                       </div>
                     </>
                   )}

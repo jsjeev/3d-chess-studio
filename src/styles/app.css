@@ -1663,6 +1663,24 @@ button:disabled {
   border: 1px solid rgba(167, 139, 250, 0.55);
 }
 
+.role-badge.is-super-1 {
+  background: linear-gradient(135deg, rgba(139, 92, 246, 0.28), rgba(79, 70, 229, 0.25));
+  color: #ddd6fe;
+  border: 1px solid rgba(139, 92, 246, 0.65);
+}
+
+.role-badge.is-super-2 {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.28), rgba(6, 182, 212, 0.22));
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.65);
+}
+
+.role-badge.is-super-3 {
+  background: linear-gradient(135deg, rgba(244, 63, 94, 0.3), rgba(168, 85, 247, 0.26));
+  color: #fda4af;
+  border: 1px solid rgba(251, 113, 133, 0.7);
+}
+
 .user-chip {
   display: inline-flex;
   align-items: center;
@@ -2076,6 +2094,12 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 7px;
+}
+
+.power-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
 }
 
 .owner-piece-picker {

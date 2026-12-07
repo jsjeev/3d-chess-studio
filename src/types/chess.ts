@@ -111,7 +111,8 @@ export interface BoardTheme {
   coordColor: string;
 }
 
-export type UserRole = 'owner' | 'admin' | 'player';
+import type { UserRole } from '../../shared/roles';
+export type { UserRole };
 
 export interface UserProfile {
   id: string;

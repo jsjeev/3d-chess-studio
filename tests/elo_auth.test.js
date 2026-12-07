@@ -194,7 +194,7 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
   );
   const nonOwnerErr = await wsPlayer.nextMsg();
   assert.equal(nonOwnerErr.type, 'error');
-  assert.match(nonOwnerErr.message, /Only the Owner/i);
+  assert.match(nonOwnerErr.message, /Super Admin Tier 1\+ or Owner/i);
 
   // Owner instantly ends match in 1 click (0-1 for test) and keeps 9999 Elo
   wsOwner.ws.send(
@@ -258,6 +258,112 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
   );
   const kickedMsg = await wsPlayer.nextMsg();
   assert.equal(kickedMsg.type, 'kicked');
+  const kickedOwnerNotice = await wsOwner.nextMsg();
+  assert.equal(kickedOwnerNotice.type, 'opponent_status');
+
+  // 6. Super Admin Tier 1 -> Tier 2 -> Tier 3 + Extreme Owner Powers
+  const saT1Res = await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/role`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ role: 'super_admin_1' }),
+  });
+  assert.equal(saT1Res.status, 200);
+  const saT1Json = await saT1Res.json();
+  assert.equal(saT1Json.user.role, 'super_admin_1');
+  assert.equal(saT1Json.user.title, 'Super Admin T1');
+
+  // Start a fresh live room between Owner and Challenger1
+  wsOwner.ws.send(JSON.stringify({ type: 'create_room', rated: false }));
+  const r2Created = await wsOwner.nextMsg();
+  wsPlayer.ws.send(JSON.stringify({ type: 'join_room', roomCode: r2Created.roomCode }));
+  await wsOwner.nextMsg(); // game_start
+  await wsPlayer.nextMsg();
+
+  // Super Admin T1 can spawn a standard Knight, blocked from Amazon & Clear Enemy
+  const t1Std = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/edit-board`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ action: 'add', square: 'e4', pieceType: 'n', color: 'b' }),
+  });
+  assert.equal(t1Std.status, 200);
+  await wsOwner.nextMsg();
+  await wsPlayer.nextMsg();
+
+  const t1ExoticDenied = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/edit-board`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ action: 'add', square: 'd4', pieceType: 'm', color: 'b' }),
+  });
+  assert.equal(t1ExoticDenied.status, 403);
+
+  // Promote to Super Admin T2: unlocks exotic pieces + flip_turn, blocked from Owner clear_enemy
+  const saT2Res = await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/role`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ role: 'super_admin_2' }),
+  });
+  assert.equal(saT2Res.status, 200);
+  const t2Exotic = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/edit-board`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ action: 'add', square: 'd4', pieceType: 'm', color: 'b' }),
+  });
+  assert.equal(t2Exotic.status, 200);
+  await wsOwner.nextMsg();
+  await wsPlayer.nextMsg();
+
+  const t2Flip = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/power`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ power: 'flip_turn', targetColor: 'b' }),
+  });
+  assert.equal(t2Flip.status, 200);
+  await wsOwner.nextMsg();
+  await wsPlayer.nextMsg();
+
+  // Promote to Super Admin T3: unlocks promote_pawns & royal_escort, blocked from Owner amazon_swarm
+  const saT3Res = await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/role`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ role: 'super_admin_3' }),
+  });
+  assert.equal(saT3Res.status, 200);
+  const t3Escort = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/power`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ power: 'royal_escort', targetColor: 'b' }),
+  });
+  assert.equal(t3Escort.status, 200);
+  await wsOwner.nextMsg();
+  await wsPlayer.nextMsg();
+
+  const t3SwarmDenied = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/power`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ power: 'amazon_swarm', targetColor: 'b' }),
+  });
+  assert.equal(t3SwarmDenied.status, 403);
+
+  // Owner Extreme Powers: Amazon Swarm & Clear Enemy
+  const ownerSwarm = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/power`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ power: 'amazon_swarm', targetColor: 'w' }),
+  });
+  assert.equal(ownerSwarm.status, 200);
+  const swarmJson = await ownerSwarm.json();
+  assert.equal(swarmJson.exoticPieces.a2.type, 'm');
+  await wsOwner.nextMsg();
+  await wsPlayer.nextMsg();
+
+  const ownerClear = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/power`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ power: 'clear_enemy', targetColor: 'w' }),
+  });
+  assert.equal(ownerClear.status, 200);
+  await wsOwner.nextMsg();
+  await wsPlayer.nextMsg();
 
   wsOwner.ws.close();
   wsPlayer.ws.close();
