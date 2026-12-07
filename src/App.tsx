@@ -26,6 +26,7 @@ import {
   Send,
   Shield,
   ShieldAlert,
+  Sparkles,
   Trophy,
   UserMinus,
   UserPlus,
@@ -338,6 +339,8 @@ export function App() {
   // Analysis State
   const [engineEnabled, setEngineEnabled] = useState(true);
   const [showBestArrow, setShowBestArrow] = useState(true);
+  const [showReviewAnnotations, setShowReviewAnnotations] = useState(true);
+  const [engineName, setEngineName] = useState<'Stockfish 19' | 'Hybrid AI'>('Stockfish 19');
   const [engineLines, setEngineLines] = useState<EngineLine[]>([]);
   const [engineThinking, setEngineThinking] = useState(false);
   const [analyzedMoves, setAnalyzedMoves] = useState<AnalyzedMove[]>([]);
@@ -453,14 +456,40 @@ export function App() {
 
   const materialInfo = useMemo(() => getCapturedAndMaterial(displayedFen), [displayedFen]);
 
+  const activeReviewMove = useMemo(() => {
+    if (mode !== 'analysis' || !showReviewAnnotations || exploreFen !== null || viewPly <= 0) {
+      return undefined;
+    }
+    return analyzedMoves[viewPly - 1];
+  }, [mode, showReviewAnnotations, exploreFen, viewPly, analyzedMoves]);
+
+  const effectiveHighlights = useMemo(
+    () =>
+      activeReviewMove?.reviewHighlights
+        ? { ...activeReviewMove.reviewHighlights, ...highlightedSquares }
+        : highlightedSquares,
+    [activeReviewMove, highlightedSquares]
+  );
+
+  const effectiveArrows = useMemo(
+    () =>
+      activeReviewMove?.reviewArrows
+        ? [...activeReviewMove.reviewArrows, ...drawnArrows]
+        : drawnArrows,
+    [activeReviewMove, drawnArrows]
+  );
+
   const bestMoveArrow = useMemo(() => {
+    if (activeReviewMove?.reviewArrows && activeReviewMove.reviewArrows.length > 0) {
+      return null;
+    }
     if (mode === 'analysis' && engineEnabled && showBestArrow && engineLines[0]?.bestMoveUci) {
       const uci = engineLines[0].bestMoveUci;
       return { from: uci.slice(0, 2), to: uci.slice(2, 4) };
     }
     if (hintArrow) return hintArrow;
     return null;
-  }, [mode, engineEnabled, showBestArrow, engineLines, hintArrow]);
+  }, [activeReviewMove, mode, engineEnabled, showBestArrow, engineLines, hintArrow]);
 
   const currentPgn = useMemo(() => {
     const c = createSafeChess(baseFen === START_FEN ? undefined : baseFen);
@@ -1624,10 +1653,11 @@ export function App() {
     setEngineThinking(true);
     const timer = setTimeout(() => {
       engineClient
-        .analyzePosition(displayedFen, 4, 800, 3)
-        .then((lines) => {
+        .analyzePosition(displayedFen, 12, 850, 3, displayedExoticPieces)
+        .then((res) => {
           if (!cancelled) {
-            setEngineLines(lines);
+            setEngineLines(res.lines);
+            setEngineName(res.engineName);
             setEngineThinking(false);
           }
         })
@@ -1640,7 +1670,7 @@ export function App() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [mode, engineEnabled, displayedFen]);
+  }, [mode, engineEnabled, displayedFen, displayedExoticPieces]);
 
   // Keyboard navigation in Analysis Mode & history browsing
   useEffect(() => {
@@ -1741,7 +1771,22 @@ export function App() {
       .then((res) => {
         setAnalyzedMoves(res.analyzedMoves);
         setGameSummary(res.summary);
+        setEngineName(res.engineName);
+        setShowReviewAnnotations(true);
         setReviewProgress(null);
+        if (res.analyzedMoves.length > 0) {
+          const firstKey = res.analyzedMoves.find(
+            (m) =>
+              m.classification === 'blunder' ||
+              m.classification === 'mistake' ||
+              m.classification === 'inaccuracy' ||
+              m.classification === 'brilliant'
+          );
+          setExploreFen(null);
+          setExploreLastMove(null);
+          setSelectedSquare(null);
+          setViewPly(firstKey ? firstKey.ply : 1);
+        }
       })
       .catch(() => {
         setReviewProgress(null);
@@ -1760,9 +1805,9 @@ export function App() {
 
   const handleHint = async () => {
     if (gameOver || botThinking) return;
-    const lines = await engineClient.analyzePosition(displayedFen, 3, 500, 1);
-    if (lines[0]?.bestMoveUci) {
-      const uci = lines[0].bestMoveUci;
+    const res = await engineClient.analyzePosition(displayedFen, 8, 500, 1, displayedExoticPieces);
+    if (res.lines[0]?.bestMoveUci) {
+      const uci = res.lines[0].bestMoveUci;
       setHintArrow({ from: uci.slice(0, 2), to: uci.slice(2, 4) });
     }
   };
@@ -2597,7 +2642,7 @@ export function App() {
                     className="btn-primary"
                     onClick={handleAnalyzeCurrentGame}
                   >
-                    <Microscope size={14} /> Analyze Game
+                    <Sparkles size={14} /> Review Game
                   </button>
                   {mode === 'online' ? (
                     <button
@@ -2648,8 +2693,8 @@ export function App() {
                   lastMove={lastMove}
                   checkSquare={checkSquare}
                   bestMoveArrow={bestMoveArrow}
-                  highlightedSquares={highlightedSquares}
-                  drawnArrows={drawnArrows}
+                  highlightedSquares={effectiveHighlights}
+                  drawnArrows={effectiveArrows}
                   interactive={isBoardInteractive}
                   onSquareClick={handleSquareClick}
                   onToggleHighlight={toggleHighlight}
@@ -2669,8 +2714,8 @@ export function App() {
                   lastMove={lastMove}
                   checkSquare={checkSquare}
                   bestMoveArrow={bestMoveArrow}
-                  highlightedSquares={highlightedSquares}
-                  drawnArrows={drawnArrows}
+                  highlightedSquares={effectiveHighlights}
+                  drawnArrows={effectiveArrows}
                   interactive={isBoardInteractive}
                   onSquareClick={handleSquareClick}
                   onToggleHighlight={toggleHighlight}
@@ -3642,6 +3687,9 @@ export function App() {
                 onToggleBestArrow={() => setShowBestArrow((v) => !v)}
                 engineLines={engineLines}
                 engineThinking={engineThinking}
+                engineName={engineName}
+                showReviewAnnotations={showReviewAnnotations}
+                onToggleReviewAnnotations={() => setShowReviewAnnotations((v) => !v)}
                 analyzedMoves={analyzedMoves}
                 gameSummary={gameSummary}
                 reviewProgress={reviewProgress}
@@ -3678,7 +3726,7 @@ export function App() {
                     className="btn-xs btn-secondary"
                     onClick={handleAnalyzeCurrentGame}
                   >
-                    <Microscope size={11} /> Analyze
+                    <Sparkles size={11} /> Review
                   </button>
                 )}
               </div>

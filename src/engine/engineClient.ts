@@ -1,4 +1,7 @@
 import { AnalyzedMove, BotDifficulty, EngineLine, GameSummary, MoveRecord } from '../types/chess';
+import { ExoticPieceMap } from '../../shared/fairyPieces';
+import { buildAnalyzedMoveFromLines, computeGameSummary } from './analyzer';
+import { stockfishService } from './stockfishService';
 
 type PendingResolver = {
   resolve: (data: unknown) => void;
@@ -10,6 +13,7 @@ class EngineClient {
   private worker: Worker | null = null;
   private pending = new Map<string, PendingResolver>();
   private counter = 0;
+  private activeReviewToken = 0;
 
   private ensureWorker(): Worker {
     if (!this.worker) {
@@ -57,38 +61,106 @@ class EngineClient {
     });
   }
 
-  analyzePosition(
+  async analyzePosition(
     fen: string,
-    maxDepth = 4,
-    timeLimitMs = 850,
-    multiPv = 3
-  ): Promise<EngineLine[]> {
+    maxDepth = 12,
+    timeLimitMs = 950,
+    multiPv = 3,
+    exoticPieces?: ExoticPieceMap
+  ): Promise<{ lines: EngineLine[]; engineName: 'Stockfish 19' | 'Hybrid AI' }> {
+    const hasExotic = exoticPieces && Object.keys(exoticPieces).length > 0;
+    if (!hasExotic && stockfishService.isAvailable()) {
+      try {
+        const lines = await stockfishService.analyzePosition(
+          fen,
+          Math.max(8, maxDepth),
+          Math.max(400, timeLimitMs),
+          multiPv
+        );
+        return { lines, engineName: 'Stockfish 19' };
+      } catch {
+        // fallback cleanly to hybrid JS worker below
+      }
+    }
+
     const worker = this.ensureWorker();
     const id = this.nextId();
-    return new Promise((resolve, reject) => {
+    const lines = await new Promise<EngineLine[]>((resolve, reject) => {
       this.pending.set(id, {
         resolve: (msg) => resolve((msg as { lines: EngineLine[] }).lines),
         reject,
       });
-      worker.postMessage({ id, type: 'analyzePosition', fen, maxDepth, timeLimitMs, multiPv });
+      worker.postMessage({
+        id,
+        type: 'analyzePosition',
+        fen,
+        maxDepth: Math.min(4, maxDepth),
+        timeLimitMs,
+        multiPv,
+      });
     });
+    return { lines, engineName: 'Hybrid AI' };
   }
 
-  analyzeGame(
+  async analyzeGame(
     moves: MoveRecord[],
     onProgress?: (done: number, total: number) => void
-  ): Promise<{ analyzedMoves: AnalyzedMove[]; summary: GameSummary }> {
+  ): Promise<{ analyzedMoves: AnalyzedMove[]; summary: GameSummary; engineName: 'Stockfish 19' | 'Hybrid AI' }> {
+    if (moves.length === 0) {
+      return {
+        analyzedMoves: [],
+        summary: computeGameSummary([]),
+        engineName: 'Stockfish 19',
+      };
+    }
+
+    const token = ++this.activeReviewToken;
+    const hasExotic = moves.some(
+      (m) =>
+        (m.exoticBefore && Object.keys(m.exoticBefore).length > 0) ||
+        (m.exoticAfter && Object.keys(m.exoticAfter).length > 0)
+    );
+
+    if (!hasExotic && stockfishService.isAvailable()) {
+      try {
+        const analyzedMoves: AnalyzedMove[] = [];
+        let prevLines = await stockfishService.analyzePosition(moves[0].fenBefore, 11, 220, 2);
+
+        for (let i = 0; i < moves.length; i++) {
+          if (this.activeReviewToken !== token) {
+            break;
+          }
+          const m = moves[i];
+          const afterLines = await stockfishService.analyzePosition(m.fenAfter, 11, 240, 2);
+          analyzedMoves.push(buildAnalyzedMoveFromLines(m, prevLines, afterLines));
+          prevLines = afterLines;
+          onProgress?.(i + 1, moves.length);
+        }
+
+        return {
+          analyzedMoves,
+          summary: computeGameSummary(analyzedMoves),
+          engineName: 'Stockfish 19',
+        };
+      } catch {
+        // Fallback below if WASM worker fails
+      }
+    }
+
     const worker = this.ensureWorker();
     const id = this.nextId();
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, {
-        resolve: (msg) =>
-          resolve(msg as { analyzedMoves: AnalyzedMove[]; summary: GameSummary }),
-        reject,
-        onProgress,
-      });
-      worker.postMessage({ id, type: 'analyzeGame', moves });
-    });
+    const res = await new Promise<{ analyzedMoves: AnalyzedMove[]; summary: GameSummary }>(
+      (resolve, reject) => {
+        this.pending.set(id, {
+          resolve: (msg) =>
+            resolve(msg as { analyzedMoves: AnalyzedMove[]; summary: GameSummary }),
+          reject,
+          onProgress,
+        });
+        worker.postMessage({ id, type: 'analyzeGame', moves });
+      }
+    );
+    return { ...res, engineName: 'Hybrid AI' };
   }
 
   resetWorker() {

@@ -2,11 +2,15 @@ import React, { useState } from 'react';
 import {
   Activity,
   ArrowLeft,
+  ArrowRight,
   BookOpen,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Cpu,
   History,
+  Lightbulb,
   Play,
   Sparkles,
   Trash2,
@@ -31,6 +35,9 @@ interface AnalysisPanelProps {
   onToggleBestArrow: () => void;
   engineLines: EngineLine[];
   engineThinking: boolean;
+  engineName?: 'Stockfish 19' | 'Hybrid AI';
+  showReviewAnnotations: boolean;
+  onToggleReviewAnnotations: () => void;
   analyzedMoves: AnalyzedMove[];
   gameSummary: GameSummary | null;
   reviewProgress: { done: number; total: number } | null;
@@ -57,6 +64,15 @@ const BADGE_META: Record<MoveClassification, { label: string; symbol: string; co
   blunder: { label: 'Blunder', symbol: '??', color: '#ef4444' },
 };
 
+function formatEvalCp(cp: number, mateIn?: number): string {
+  if (mateIn !== undefined) {
+    if (mateIn === 0) return cp >= 0 ? '1-0' : '0-1';
+    return mateIn > 0 ? `#${mateIn}` : `-#${Math.abs(mateIn)}`;
+  }
+  const pawns = cp / 100;
+  return `${pawns >= 0 ? '+' : ''}${pawns.toFixed(1)}`;
+}
+
 function formatScore(line: EngineLine): string {
   if (line.mateIn !== undefined) {
     if (line.mateIn === 0) return line.scoreCp >= 0 ? '1-0' : '0-1';
@@ -75,6 +91,9 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
   onToggleBestArrow,
   engineLines,
   engineThinking,
+  engineName = 'Stockfish 19',
+  showReviewAnnotations,
+  onToggleReviewAnnotations,
   analyzedMoves,
   gameSummary,
   reviewProgress,
@@ -96,6 +115,19 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
 
   const currentAnalysis =
     !isExploringLine && currentPly > 0 ? analyzedMoves[currentPly - 1] : undefined;
+
+  const findNextMistakePly = (dir: 1 | -1) => {
+    if (analyzedMoves.length === 0) return;
+    const isKey = (c: MoveClassification) =>
+      c === 'blunder' || c === 'mistake' || c === 'inaccuracy' || c === 'brilliant' || c === 'great';
+    if (dir === 1) {
+      const found = analyzedMoves.find((m) => m.ply > currentPly && isKey(m.classification));
+      if (found) onSelectPly(found.ply);
+    } else {
+      const rev = [...analyzedMoves].reverse().find((m) => m.ply < currentPly && isKey(m.classification));
+      if (rev) onSelectPly(rev.ply);
+    }
+  };
 
   const handleCopy = async (kind: 'fen' | 'pgn', val: string) => {
     try {
@@ -153,13 +185,24 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
               <input type="checkbox" checked={showBestArrow} onChange={onToggleBestArrow} />
               <span>Best Move Arrow</span>
             </label>
+            <label className="toggle-pill">
+              <input
+                type="checkbox"
+                checked={showReviewAnnotations}
+                onChange={onToggleReviewAnnotations}
+              />
+              <span>Review Arrows</span>
+            </label>
           </div>
 
           {engineEnabled && (
             <div className="engine-lines-card">
               <div className="engine-lines-head">
                 <span className="inline-flex-center">
-                  <Activity size={13} /> Multi-PV Analysis
+                  <Activity size={13} /> {engineName}
+                  <span className="engine-badge-sf">
+                    {engineName === 'Stockfish 19' ? 'NNUE' : 'Exotic'}
+                  </span>
                 </span>
                 <span className="muted-text">
                   {engineThinking
@@ -193,7 +236,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
           )}
 
           {currentAnalysis && (
-            <div className="move-verdict-card">
+            <div className="move-verdict-card ai-coach-card">
               <div className="verdict-top">
                 <span
                   className="verdict-badge"
@@ -204,20 +247,104 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                   }}
                 >
                   {BADGE_META[currentAnalysis.classification].symbol}{' '}
-                  {currentAnalysis.san} is {BADGE_META[currentAnalysis.classification].label}
+                  {currentAnalysis.moveNumber}
+                  {currentAnalysis.color === 'w' ? '.' : '...'} {currentAnalysis.san} is{' '}
+                  {BADGE_META[currentAnalysis.classification].label}
                 </span>
-                {currentAnalysis.cpLoss > 0 && (
-                  <span className="muted-text">
-                    -{Math.round(currentAnalysis.cpLoss) / 100} loss
-                  </span>
-                )}
+                <span className="muted-text">
+                  {formatEvalCp(currentAnalysis.evalBeforeCp, currentAnalysis.mateBefore)} →{' '}
+                  <strong>
+                    {formatEvalCp(currentAnalysis.evalAfterCp, currentAnalysis.mateAfter)}
+                  </strong>
+                </span>
               </div>
+
+              {currentAnalysis.explanation && (
+                <div className="ai-coach-explanation">{currentAnalysis.explanation}</div>
+              )}
+
               {currentAnalysis.bestMoveSan &&
                 currentAnalysis.bestMoveSan !== currentAnalysis.san && (
                   <div className="verdict-best">
-                    Best move was <strong>{currentAnalysis.bestMoveSan}</strong>
+                    Stockfish best move: <strong>{currentAnalysis.bestMoveSan}</strong>
                   </div>
                 )}
+
+              {currentAnalysis.coachingTip && (
+                <div className="ai-coach-tip">
+                  <Lightbulb size={13} /> <span>{currentAnalysis.coachingTip}</span>
+                </div>
+              )}
+
+              {showReviewAnnotations && (
+                <div className="arrow-legend">
+                  <span className="legend-dot is-green">Green = Best / Strong</span>
+                  <span className="legend-dot is-red">Red/Yellow = Played Error</span>
+                  <span className="legend-dot is-blue">Blue = Threat / Target</span>
+                </div>
+              )}
+
+              <div className="review-nav-row">
+                <button
+                  type="button"
+                  className="btn-xs btn-secondary"
+                  disabled={currentPly <= 1}
+                  onClick={() => findNextMistakePly(-1)}
+                  title="Previous key moment"
+                >
+                  <ArrowLeft size={12} /> Key
+                </button>
+                <button
+                  type="button"
+                  className="btn-xs btn-secondary"
+                  disabled={currentPly <= 1}
+                  onClick={() => onSelectPly(Math.max(1, currentPly - 1))}
+                >
+                  <ChevronLeft size={12} /> Prev
+                </button>
+                <button
+                  type="button"
+                  className="btn-xs btn-primary"
+                  disabled={currentPly >= totalPlies}
+                  onClick={() => onSelectPly(Math.min(totalPlies, currentPly + 1))}
+                >
+                  Next <ChevronRight size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="btn-xs btn-secondary"
+                  disabled={currentPly >= totalPlies}
+                  onClick={() => findNextMistakePly(1)}
+                  title="Next mistake or highlight"
+                >
+                  Key <ArrowRight size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!currentAnalysis && analyzedMoves.length > 0 && currentPly === 0 && (
+            <div className="move-verdict-card ai-coach-card">
+              <div className="ai-coach-explanation">
+                Game Review ready! Click <strong>Next Move</strong> to walk through Stockfish’s AI
+                move-by-move explanations with arrows & highlights.
+              </div>
+              <div className="review-nav-row">
+                <button
+                  type="button"
+                  className="btn-xs btn-primary"
+                  onClick={() => onSelectPly(1)}
+                >
+                  Start AI Review <ChevronRight size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="btn-xs btn-secondary"
+                  onClick={() => findNextMistakePly(1)}
+                >
+                  Jump to First Key Moment <ArrowRight size={12} />
+                </button>
+              </div>
             </div>
           )}
 
@@ -230,8 +357,8 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
             >
               <Sparkles size={15} />
               {reviewProgress
-                ? `Reviewing Move ${reviewProgress.done}/${reviewProgress.total}...`
-                : 'Run Full Game Review'}
+                ? `Stockfish Reviewing ${reviewProgress.done}/${reviewProgress.total}...`
+                : 'Run Stockfish Game Review'}
             </button>
           </div>
 

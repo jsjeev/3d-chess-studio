@@ -71,6 +71,10 @@ export interface AnalyzedMove {
   bestMoveSan?: string;
   cpLoss: number;
   classification: MoveClassification;
+  explanation?: string;
+  coachingTip?: string;
+  reviewHighlights?: Record<string, AnnotationColor>;
+  reviewArrows?: BoardAnnotationArrow[];
 }
 
 export interface GameSummary {

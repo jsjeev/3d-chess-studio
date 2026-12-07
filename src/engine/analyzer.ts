@@ -1,6 +1,7 @@
 import { Chess } from 'chess.js';
 import { analyzePosition } from './chessAI';
-import { AnalyzedMove, GameSummary, MoveClassification, MoveRecord } from '../types/chess';
+import { buildMoveCoachFeedback } from './moveCoach';
+import { AnalyzedMove, EngineLine, GameSummary, MoveClassification, MoveRecord } from '../types/chess';
 
 /**
  * Converts centipawn evaluation (White's perspective) to White's win probability [0..100].
@@ -72,17 +73,102 @@ export function computeGameSummary(moves: AnalyzedMove[]): GameSummary {
   };
 }
 
-function getMaterialBalance(fen: string): number {
-  const chess = new Chess(fen);
-  const vals: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
-  let sum = 0;
-  for (const row of chess.board()) {
-    for (const sq of row) {
-      if (!sq) continue;
-      sum += sq.color === 'w' ? vals[sq.type] : -vals[sq.type];
+export function getMaterialBalance(fen: string): number {
+  try {
+    const chess = new Chess(fen);
+    const vals: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+    let sum = 0;
+    for (const row of chess.board()) {
+      for (const sq of row) {
+        if (!sq) continue;
+        sum += sq.color === 'w' ? vals[sq.type] : -vals[sq.type];
+      }
     }
+    return sum;
+  } catch {
+    return 0;
   }
-  return sum;
+}
+
+export function buildAnalyzedMoveFromLines(
+  m: MoveRecord,
+  beforeLines: EngineLine[],
+  afterLines: EngineLine[]
+): AnalyzedMove {
+  const playedUci = m.from + m.to + (m.promotion ?? '');
+  const bestBefore = beforeLines[0];
+  const secondBefore = beforeLines[1];
+  const bestAfter = afterLines[0];
+
+  const evalBeforeCp = bestBefore?.scoreCp ?? 0;
+  const mateBefore = bestBefore?.mateIn;
+  const evalAfterCp = bestAfter?.scoreCp ?? 0;
+  const mateAfter = bestAfter?.mateIn;
+
+  const winBeforeForMover =
+    m.color === 'w' ? cpToWinPercent(evalBeforeCp) : 100 - cpToWinPercent(evalBeforeCp);
+  const winAfterForMover =
+    m.color === 'w' ? cpToWinPercent(evalAfterCp) : 100 - cpToWinPercent(evalAfterCp);
+
+  const cpFromMoverBefore = m.color === 'w' ? evalBeforeCp : -evalBeforeCp;
+  const cpFromMoverAfter = m.color === 'w' ? evalAfterCp : -evalAfterCp;
+  const cpLoss = Math.max(0, cpFromMoverBefore - cpFromMoverAfter);
+
+  const matBefore = getMaterialBalance(m.fenBefore);
+  const matAfter = getMaterialBalance(m.fenAfter);
+  const matDeltaForMover = m.color === 'w' ? matAfter - matBefore : matBefore - matAfter;
+  const isSacrifice = matDeltaForMover <= -2 && cpLoss <= 30;
+
+  let wasOnlyGoodMove = false;
+  if (bestBefore && secondBefore) {
+    const gap =
+      m.color === 'w'
+        ? bestBefore.scoreCp - secondBefore.scoreCp
+        : secondBefore.scoreCp - bestBefore.scoreCp;
+    wasOnlyGoodMove = gap >= 160;
+  }
+
+  const classification = classifyMove(
+    playedUci,
+    bestBefore?.bestMoveUci,
+    winBeforeForMover,
+    winAfterForMover,
+    cpLoss,
+    isSacrifice,
+    wasOnlyGoodMove
+  );
+
+  const coach = buildMoveCoachFeedback({
+    move: m,
+    classification,
+    cpLoss,
+    bestBefore,
+    bestAfter,
+  });
+
+  return {
+    ply: m.ply,
+    moveNumber: m.moveNumber,
+    color: m.color,
+    san: m.san,
+    from: m.from,
+    to: m.to,
+    promotion: m.promotion,
+    fenBefore: m.fenBefore,
+    fenAfter: m.fenAfter,
+    evalBeforeCp,
+    evalAfterCp,
+    mateBefore,
+    mateAfter,
+    bestMoveUci: bestBefore?.bestMoveUci,
+    bestMoveSan: bestBefore?.bestMoveSan,
+    cpLoss,
+    classification,
+    explanation: coach.explanation,
+    coachingTip: coach.coachingTip,
+    reviewHighlights: coach.reviewHighlights,
+    reviewArrows: coach.reviewArrows,
+  };
 }
 
 export function reviewFullGame(
@@ -100,71 +186,8 @@ export function reviewFullGame(
     if (shouldAbort?.()) break;
 
     const m = moves[i];
-    const playedUci = m.from + m.to + (m.promotion ?? '');
-    const bestBefore = prevLines[0];
-    const secondBefore = prevLines[1];
-
-    const evalBeforeCp = bestBefore?.scoreCp ?? 0;
-    const mateBefore = bestBefore?.mateIn;
-
-    // Evaluate position after move
     const afterLines = analyzePosition(m.fenAfter, 3, 240, 2);
-    const bestAfter = afterLines[0];
-    const evalAfterCp = bestAfter?.scoreCp ?? 0;
-    const mateAfter = bestAfter?.mateIn;
-
-    const winBeforeForMover =
-      m.color === 'w' ? cpToWinPercent(evalBeforeCp) : 100 - cpToWinPercent(evalBeforeCp);
-    const winAfterForMover =
-      m.color === 'w' ? cpToWinPercent(evalAfterCp) : 100 - cpToWinPercent(evalAfterCp);
-
-    const cpFromMoverBefore = m.color === 'w' ? evalBeforeCp : -evalBeforeCp;
-    const cpFromMoverAfter = m.color === 'w' ? evalAfterCp : -evalAfterCp;
-    const cpLoss = Math.max(0, cpFromMoverBefore - cpFromMoverAfter);
-
-    const matBefore = getMaterialBalance(m.fenBefore);
-    const matAfter = getMaterialBalance(m.fenAfter);
-    const matDeltaForMover = m.color === 'w' ? matAfter - matBefore : matBefore - matAfter;
-    const isSacrifice = matDeltaForMover <= -2 && cpLoss <= 25;
-
-    let wasOnlyGoodMove = false;
-    if (bestBefore && secondBefore) {
-      const gap =
-        m.color === 'w'
-          ? bestBefore.scoreCp - secondBefore.scoreCp
-          : secondBefore.scoreCp - bestBefore.scoreCp;
-      wasOnlyGoodMove = gap >= 160;
-    }
-
-    const classification = classifyMove(
-      playedUci,
-      bestBefore?.bestMoveUci,
-      winBeforeForMover,
-      winAfterForMover,
-      cpLoss,
-      isSacrifice,
-      wasOnlyGoodMove
-    );
-
-    analyzed.push({
-      ply: m.ply,
-      moveNumber: m.moveNumber,
-      color: m.color,
-      san: m.san,
-      from: m.from,
-      to: m.to,
-      promotion: m.promotion,
-      fenBefore: m.fenBefore,
-      fenAfter: m.fenAfter,
-      evalBeforeCp,
-      evalAfterCp,
-      mateBefore,
-      mateAfter,
-      bestMoveUci: bestBefore?.bestMoveUci,
-      bestMoveSan: bestBefore?.bestMoveSan,
-      cpLoss,
-      classification,
-    });
+    analyzed.push(buildAnalyzedMoveFromLines(m, prevLines, afterLines));
 
     prevLines = afterLines;
     onProgress?.(i + 1, moves.length);
