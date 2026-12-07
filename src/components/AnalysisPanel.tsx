@@ -1,0 +1,399 @@
+import React, { useState } from 'react';
+import {
+  Activity,
+  ArrowLeft,
+  BookOpen,
+  Check,
+  Copy,
+  Cpu,
+  History,
+  Play,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { CLASSIC_GAMES } from '../constants/chessConfig';
+import {
+  AnalyzedMove,
+  EngineLine,
+  GameSummary,
+  MoveClassification,
+  SavedGame,
+} from '../types/chess';
+import { EvalChart } from './EvalChart';
+
+interface AnalysisPanelProps {
+  fen: string;
+  pgn: string;
+  engineEnabled: boolean;
+  onToggleEngine: () => void;
+  showBestArrow: boolean;
+  onToggleBestArrow: () => void;
+  engineLines: EngineLine[];
+  engineThinking: boolean;
+  analyzedMoves: AnalyzedMove[];
+  gameSummary: GameSummary | null;
+  reviewProgress: { done: number; total: number } | null;
+  currentPly: number;
+  totalPlies: number;
+  isExploringLine: boolean;
+  savedGames: SavedGame[];
+  onRunGameReview: () => void;
+  onSelectPly: (ply: number) => void;
+  onExitExplore: () => void;
+  onLoadPgnOrFen: (input: string) => string | null;
+  onLoadSavedGame: (game: SavedGame) => void;
+  onDeleteSavedGame: (id: string) => void;
+}
+
+const BADGE_META: Record<MoveClassification, { label: string; symbol: string; color: string }> = {
+  brilliant: { label: 'Brilliant', symbol: '!!', color: '#22d3ee' },
+  great: { label: 'Great', symbol: '!', color: '#38bdf8' },
+  best: { label: 'Best', symbol: '★', color: '#22c55e' },
+  book: { label: 'Book', symbol: '📖', color: '#a78bfa' },
+  good: { label: 'Good', symbol: '✓', color: '#86efac' },
+  inaccuracy: { label: 'Inaccuracy', symbol: '?!', color: '#eab308' },
+  mistake: { label: 'Mistake', symbol: '?', color: '#f97316' },
+  blunder: { label: 'Blunder', symbol: '??', color: '#ef4444' },
+};
+
+function formatScore(line: EngineLine): string {
+  if (line.mateIn !== undefined) {
+    if (line.mateIn === 0) return line.scoreCp >= 0 ? '1-0' : '0-1';
+    return line.mateIn > 0 ? `#${line.mateIn}` : `-#${Math.abs(line.mateIn)}`;
+  }
+  const pawns = line.scoreCp / 100;
+  return `${pawns >= 0 ? '+' : ''}${pawns.toFixed(2)}`;
+}
+
+export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
+  fen,
+  pgn,
+  engineEnabled,
+  onToggleEngine,
+  showBestArrow,
+  onToggleBestArrow,
+  engineLines,
+  engineThinking,
+  analyzedMoves,
+  gameSummary,
+  reviewProgress,
+  currentPly,
+  totalPlies,
+  isExploringLine,
+  savedGames,
+  onRunGameReview,
+  onSelectPly,
+  onExitExplore,
+  onLoadPgnOrFen,
+  onLoadSavedGame,
+  onDeleteSavedGame,
+}) => {
+  const [subTab, setSubTab] = useState<'engine' | 'import' | 'history'>('engine');
+  const [importText, setImportText] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
+  const [copiedType, setCopiedType] = useState<'fen' | 'pgn' | null>(null);
+
+  const currentAnalysis =
+    !isExploringLine && currentPly > 0 ? analyzedMoves[currentPly - 1] : undefined;
+
+  const handleCopy = async (kind: 'fen' | 'pgn', val: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedType(kind);
+      setTimeout(() => setCopiedType(null), 1500);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
+
+  return (
+    <div className="analysis-panel">
+      <div className="subtab-row">
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'engine' ? 'is-active' : ''}`}
+          onClick={() => setSubTab('engine')}
+        >
+          <Cpu size={14} /> Engine & Review
+        </button>
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'import' ? 'is-active' : ''}`}
+          onClick={() => setSubTab('import')}
+        >
+          <Upload size={14} /> PGN / FEN
+        </button>
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'history' ? 'is-active' : ''}`}
+          onClick={() => setSubTab('history')}
+        >
+          <History size={14} /> History ({savedGames.length})
+        </button>
+      </div>
+
+      {isExploringLine && (
+        <div className="explore-banner">
+          <span>Exploring custom variation</span>
+          <button type="button" className="btn-xs btn-primary" onClick={onExitExplore}>
+            <ArrowLeft size={12} /> Back to Game
+          </button>
+        </div>
+      )}
+
+      {subTab === 'engine' && (
+        <div className="analysis-section">
+          <div className="engine-toggles">
+            <label className="toggle-pill">
+              <input type="checkbox" checked={engineEnabled} onChange={onToggleEngine} />
+              <span>Engine Eval</span>
+            </label>
+            <label className="toggle-pill">
+              <input type="checkbox" checked={showBestArrow} onChange={onToggleBestArrow} />
+              <span>Best Move Arrow</span>
+            </label>
+          </div>
+
+          {engineEnabled && (
+            <div className="engine-lines-card">
+              <div className="engine-lines-head">
+                <span className="inline-flex-center">
+                  <Activity size={13} /> Multi-PV Analysis
+                </span>
+                <span className="muted-text">
+                  {engineThinking
+                    ? 'Calculating...'
+                    : engineLines[0]
+                    ? `Depth ${engineLines[0].depth}`
+                    : 'Ready'}
+                </span>
+              </div>
+              {engineLines.length === 0 ? (
+                <div className="muted-text small-pad">No legal moves in this position.</div>
+              ) : (
+                <div className="engine-lines-list">
+                  {engineLines.map((line) => (
+                    <div key={line.multipv} className="engine-line-row">
+                      <span
+                        className={`eval-pill ${
+                          (line.mateIn !== undefined ? line.mateIn > 0 : line.scoreCp >= 0)
+                            ? 'is-pos'
+                            : 'is-neg'
+                        }`}
+                      >
+                        {formatScore(line)}
+                      </span>
+                      <span className="engine-pv-text">{line.pvSan.join(' ')}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {currentAnalysis && (
+            <div className="move-verdict-card">
+              <div className="verdict-top">
+                <span
+                  className="verdict-badge"
+                  style={{
+                    backgroundColor: `${BADGE_META[currentAnalysis.classification].color}22`,
+                    color: BADGE_META[currentAnalysis.classification].color,
+                    borderColor: `${BADGE_META[currentAnalysis.classification].color}55`,
+                  }}
+                >
+                  {BADGE_META[currentAnalysis.classification].symbol}{' '}
+                  {currentAnalysis.san} is {BADGE_META[currentAnalysis.classification].label}
+                </span>
+                {currentAnalysis.cpLoss > 0 && (
+                  <span className="muted-text">
+                    -{Math.round(currentAnalysis.cpLoss) / 100} loss
+                  </span>
+                )}
+              </div>
+              {currentAnalysis.bestMoveSan &&
+                currentAnalysis.bestMoveSan !== currentAnalysis.san && (
+                  <div className="verdict-best">
+                    Best move was <strong>{currentAnalysis.bestMoveSan}</strong>
+                  </div>
+                )}
+            </div>
+          )}
+
+          <div className="review-actions">
+            <button
+              type="button"
+              className="btn-primary full-width"
+              disabled={totalPlies === 0 || reviewProgress !== null}
+              onClick={onRunGameReview}
+            >
+              <Sparkles size={15} />
+              {reviewProgress
+                ? `Reviewing Move ${reviewProgress.done}/${reviewProgress.total}...`
+                : 'Run Full Game Review'}
+            </button>
+          </div>
+
+          {reviewProgress && (
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{
+                  width: `${Math.round((reviewProgress.done / Math.max(1, reviewProgress.total)) * 100)}%`,
+                }}
+              />
+            </div>
+          )}
+
+          {gameSummary && analyzedMoves.length > 0 && (
+            <>
+              <div className="accuracy-grid">
+                <div className="accuracy-card is-white">
+                  <span className="acc-label">White Accuracy</span>
+                  <strong className="acc-value">{gameSummary.whiteAccuracy}%</strong>
+                </div>
+                <div className="accuracy-card is-black">
+                  <span className="acc-label">Black Accuracy</span>
+                  <strong className="acc-value">{gameSummary.blackAccuracy}%</strong>
+                </div>
+              </div>
+
+              <div className="counts-table">
+                {(['brilliant', 'great', 'best', 'inaccuracy', 'mistake', 'blunder'] as MoveClassification[]).map(
+                  (cls) => (
+                    <div key={cls} className="count-row">
+                      <span className="count-num">{gameSummary.counts.w[cls]}</span>
+                      <span
+                        className="count-label"
+                        style={{ color: BADGE_META[cls].color }}
+                      >
+                        {BADGE_META[cls].symbol} {BADGE_META[cls].label}
+                      </span>
+                      <span className="count-num">{gameSummary.counts.b[cls]}</span>
+                    </div>
+                  )
+                )}
+              </div>
+
+              <EvalChart
+                moves={analyzedMoves}
+                currentPly={currentPly}
+                onSelectPly={onSelectPly}
+              />
+            </>
+          )}
+        </div>
+      )}
+
+      {subTab === 'import' && (
+        <div className="analysis-section">
+          <div className="copy-row">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => handleCopy('pgn', pgn)}
+            >
+              {copiedType === 'pgn' ? <Check size={13} /> : <Copy size={13} />}
+              {copiedType === 'pgn' ? 'Copied PGN' : 'Copy PGN'}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => handleCopy('fen', fen)}
+            >
+              {copiedType === 'fen' ? <Check size={13} /> : <Copy size={13} />}
+              {copiedType === 'fen' ? 'Copied FEN' : 'Copy FEN'}
+            </button>
+          </div>
+
+          <label className="field-label">Paste PGN or FEN to Analyze</label>
+          <textarea
+            className="pgn-textarea"
+            rows={5}
+            placeholder="Paste PGN moves (e.g. 1. e4 e5 2. Nf3 Nc6...) or a FEN string"
+            value={importText}
+            onChange={(e) => {
+              setImportText(e.target.value);
+              setImportError(null);
+            }}
+          />
+          {importError && <div className="error-text">{importError}</div>}
+          <button
+            type="button"
+            className="btn-primary full-width"
+            onClick={() => {
+              const err = onLoadPgnOrFen(importText);
+              if (err) setImportError(err);
+              else setSubTab('engine');
+            }}
+          >
+            <Play size={14} /> Load Position / Game
+          </button>
+
+          <div className="classic-list-head">
+            <BookOpen size={13} /> Classic Masterpieces
+          </div>
+          <div className="classic-list">
+            {CLASSIC_GAMES.map((g) => (
+              <button
+                key={g.id}
+                type="button"
+                className="classic-item"
+                onClick={() => {
+                  onLoadPgnOrFen(g.pgn);
+                  setSubTab('engine');
+                }}
+              >
+                {g.title}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {subTab === 'history' && (
+        <div className="analysis-section">
+          {savedGames.length === 0 ? (
+            <div className="empty-state">
+              No completed games saved yet. Finish a Bot, Offline, or Online game and it will appear here for analysis!
+            </div>
+          ) : (
+            <div className="history-list">
+              {savedGames.map((game) => (
+                <div key={game.id} className="history-item">
+                  <div
+                    className="history-main"
+                    onClick={() => {
+                      onLoadSavedGame(game);
+                      setSubTab('engine');
+                    }}
+                  >
+                    <div className="history-players">
+                      <span>{game.whiteName}</span>
+                      <span className="muted-text">vs</span>
+                      <span>{game.blackName}</span>
+                    </div>
+                    <div className="history-meta">
+                      <span className="result-pill">{game.result}</span>
+                      <span>{game.reason}</span>
+                      <span>{game.moveCount} moves</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-danger-btn"
+                    title="Delete saved game"
+                    onClick={() => onDeleteSavedGame(game.id)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

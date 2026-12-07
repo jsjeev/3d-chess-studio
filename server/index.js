@@ -1,0 +1,1061 @@
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { Chess } from 'chess.js';
+import { loadEnvFile } from './env.js';
+import { db } from './db.js';
+import { calculateEloUpdate } from './elo.js';
+import { getAuthenticatedUser, registerAuthRoutes, verifySessionToken } from './auth.js';
+import {
+  EXOTIC_PIECES,
+  EXOTIC_SYMBOLS,
+  STANDARD_SYMBOLS,
+  applyHybridMove,
+} from '../shared/fairyPieces.js';
+
+loadEnvFile();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
+
+const PORT = Number(process.env.PORT || 3000);
+const DISCONNECT_FORFEIT_MS = 45_000;
+const OPENING_ABORT_MS = 45_000;
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json());
+registerAuthRoutes(app);
+
+const rooms = new Map();
+const quickMatchQueue = [];
+const activeUserSockets = new Map();
+
+const BLOCKED_CHAT_PATTERNS = [/\bfuck\b/i, /\bshit\b/i, /\bbitch\b/i, /\bslut\b/i];
+
+function sanitizeChatText(text) {
+  let out = String(text || '').trim().slice(0, 240);
+  for (const pat of BLOCKED_CHAT_PATTERNS) {
+    out = out.replace(pat, '***');
+  }
+  return out;
+}
+
+function generateRoomCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  do {
+    code = '';
+    for (let i = 0; i < 6; i++) {
+      code += chars[Math.floor(Math.random() * chars.length)];
+    }
+  } while (rooms.has(code));
+  return code;
+}
+
+function sendJson(ws, payload) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function resolveSocketIdentity(ws, msg) {
+  const token = msg?.token || ws.authToken || null;
+  if (token) {
+    const payload = verifySessionToken(token);
+    if (payload) {
+      const user = db.findUserById(payload.sub);
+      if (user) {
+        return {
+          userId: user.id,
+          name: user.username,
+          elo: user.elo,
+          role: user.role,
+          title: user.title,
+          fairPlayAccepted:
+            user.role === 'owner' || user.role === 'admin'
+              ? true
+              : Boolean(user.fairPlayAccepted),
+          banned: Boolean(user.banned),
+          muted: Boolean(user.muted),
+          isGuest: false,
+        };
+      }
+    }
+  }
+
+  return {
+    userId: null,
+    name: String(msg?.playerName || 'Guest').trim().slice(0, 20) || 'Guest',
+    elo: null,
+    role: 'player',
+    title: null,
+    fairPlayAccepted: Boolean(msg?.fairPlayAccepted),
+    isGuest: true,
+  };
+}
+
+function getGameOverReason(chess) {
+  if (chess.isCheckmate()) {
+    return {
+      result: chess.turn() === 'w' ? '0-1' : '1-0',
+      reason: 'Checkmate',
+    };
+  }
+  if (chess.isStalemate()) {
+    return { result: '1/2-1/2', reason: 'Stalemate' };
+  }
+  if (chess.isThreefoldRepetition()) {
+    return { result: '1/2-1/2', reason: 'Threefold repetition' };
+  }
+  if (chess.isInsufficientMaterial()) {
+    return { result: '1/2-1/2', reason: 'Insufficient material' };
+  }
+  if (chess.isDraw()) {
+    return { result: '1/2-1/2', reason: '50-move rule / Draw' };
+  }
+  return null;
+}
+
+function formatPlayerSummary(player) {
+  if (!player) return null;
+  return {
+    id: player.userId,
+    name: player.name,
+    elo: player.elo,
+    role: player.role,
+    title: player.title,
+    isGuest: player.isGuest,
+    connected: Boolean(player.ws && player.ws.readyState === 1),
+  };
+}
+
+function broadcastRoomState(room, eventType, extra = {}) {
+  const payloadBase = {
+    type: eventType,
+    roomCode: room.code,
+    rated: room.rated,
+    fen: room.chess.fen(),
+    exoticPieces: room.exoticPieces || {},
+    pgn: room.chess.pgn(),
+    turn: room.chess.turn(),
+    clocks: { ...room.clocks },
+    timeControl: room.timeControl,
+    players: {
+      w: formatPlayerSummary(room.players.w),
+      b: formatPlayerSummary(room.players.b),
+    },
+    status: room.status,
+    result: room.result,
+    reason: room.reason,
+    drawOfferedBy: room.drawOfferedBy,
+    eloUpdates: room.eloUpdates || null,
+    ...extra,
+  };
+
+  if (room.players.w?.ws) {
+    sendJson(room.players.w.ws, { ...payloadBase, yourColor: 'w' });
+  }
+  if (room.players.b?.ws) {
+    sendJson(room.players.b.ws, { ...payloadBase, yourColor: 'b' });
+  }
+}
+
+function clearRoomTimers(room) {
+  if (room.disconnectTimers) {
+    for (const color of ['w', 'b']) {
+      if (room.disconnectTimers[color]) {
+        clearTimeout(room.disconnectTimers[color]);
+        room.disconnectTimers[color] = null;
+      }
+    }
+  }
+}
+
+function finalizeGame(room, result, reason, isAbort = false) {
+  if (room.status === 'ended') return;
+  clearRoomTimers(room);
+  room.status = 'ended';
+  room.result = result;
+  room.reason = reason;
+  room.eloUpdates = null;
+
+  const plies = room.totalPlies ?? room.chess.history().length;
+  if (
+    room.rated &&
+    !isAbort &&
+    (plies >= 2 || room.forceRatedOnEnd) &&
+    room.players.w?.userId &&
+    room.players.b?.userId &&
+    (result === '1-0' || result === '0-1' || result === '1/2-1/2')
+  ) {
+    const wUser = db.findUserById(room.players.w.userId);
+    const bUser = db.findUserById(room.players.b.userId);
+    if (wUser && bUser) {
+      const update = calculateEloUpdate(wUser, bUser, result);
+      const wBefore = wUser.elo;
+      const bBefore = bUser.elo;
+      db.recordRatedResult(
+        wUser.id,
+        bUser.id,
+        result,
+        reason,
+        room.chess.pgn(),
+        update
+      );
+      room.players.w.elo = update.whiteNew;
+      room.players.b.elo = update.blackNew;
+      room.eloUpdates = {
+        w: { before: wBefore, after: update.whiteNew, delta: update.whiteDelta },
+        b: { before: bBefore, after: update.blackNew, delta: update.blackDelta },
+      };
+    }
+  }
+
+  broadcastRoomState(room, 'game_over');
+}
+
+function startRoomGame(room) {
+  clearRoomTimers(room);
+  room.chess = new Chess();
+  room.exoticPieces = {};
+  room.totalPlies = 0;
+  room.forceRatedOnEnd = false;
+  room.status = 'playing';
+  room.result = null;
+  room.reason = null;
+  room.drawOfferedBy = null;
+  room.eloUpdates = null;
+  room.rematchVotes = new Set();
+  const initial = room.timeControl?.initialSeconds ?? 0;
+  room.clocks = { w: initial, b: initial };
+  room.lastTickAt = Date.now();
+  room.startedAt = Date.now();
+  broadcastRoomState(room, 'game_start');
+}
+
+function updateActiveClock(room) {
+  if (room.status !== 'playing') return false;
+
+  const hasStaff =
+    room.players.w?.role === 'owner' ||
+    room.players.w?.role === 'admin' ||
+    room.players.b?.role === 'owner' ||
+    room.players.b?.role === 'admin';
+
+  // Fair play opening abort check if < 2 plies after OPENING_ABORT_MS (staff exempt)
+  const plies = room.totalPlies ?? room.chess.history().length;
+  if (!hasStaff && plies < 2 && Date.now() - room.lastTickAt > OPENING_ABORT_MS) {
+    finalizeGame(room, '*', 'Game aborted (no opening move)', true);
+    return true;
+  }
+
+  if (!room.timeControl || room.timeControl.initialSeconds <= 0) return false;
+  if (plies === 0) {
+    room.lastTickAt = Date.now();
+    return false;
+  }
+
+  const now = Date.now();
+  const elapsedSec = (now - room.lastTickAt) / 1000;
+  room.lastTickAt = now;
+  const turn = room.chess.turn();
+  room.clocks[turn] = Math.max(0, room.clocks[turn] - elapsedSec);
+  if (room.clocks[turn] <= 0) {
+    finalizeGame(room, turn === 'w' ? '0-1' : '1-0', 'Time expired');
+    return true;
+  }
+  return false;
+}
+
+function removeFromQueue(ws) {
+  for (let i = quickMatchQueue.length - 1; i >= 0; i--) {
+    if (quickMatchQueue[i].ws === ws) {
+      quickMatchQueue.splice(i, 1);
+    }
+  }
+}
+
+function cleanupClientRooms(ws) {
+  removeFromQueue(ws);
+  for (const [code, room] of rooms.entries()) {
+    let changed = false;
+    for (const color of ['w', 'b']) {
+      if (room.players[color]?.ws === ws) {
+        room.players[color].ws = null;
+        changed = true;
+
+        if (room.status === 'playing') {
+          if (room.disconnectTimers[color]) clearTimeout(room.disconnectTimers[color]);
+          room.disconnectTimers[color] = setTimeout(() => {
+            if (room.status === 'playing' && !room.players[color]?.ws) {
+              const winnerResult = color === 'w' ? '0-1' : '1-0';
+              finalizeGame(
+                room,
+                winnerResult,
+                `${color === 'w' ? 'White' : 'Black'} abandoned the game`
+              );
+            }
+          }, DISCONNECT_FORFEIT_MS);
+        }
+      }
+    }
+    if (changed) {
+      const anyConnected =
+        (room.players.w?.ws && room.players.w.ws.readyState === 1) ||
+        (room.players.b?.ws && room.players.b.ws.readyState === 1);
+      if (!anyConnected) {
+        clearRoomTimers(room);
+        rooms.delete(code);
+      } else {
+        broadcastRoomState(room, 'opponent_status');
+      }
+    }
+  }
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    activeRooms: rooms.size,
+    queueLength: quickMatchQueue.length,
+  });
+});
+
+function kickSeatFromRoom(room, seat, actor) {
+  const target = room.players[seat];
+  if (!target) return { error: 'Seat is empty.' };
+  if (target.role === 'owner' && actor.role !== 'owner') {
+    return { error: 'Only the Owner can kick an Owner.' };
+  }
+  if (target.role === 'admin' && actor.role !== 'owner' && target.userId !== actor.id) {
+    return { error: 'Only the Owner can kick an Admin.' };
+  }
+
+  const kickedWs = target.ws;
+  if (room.disconnectTimers?.[seat]) {
+    clearTimeout(room.disconnectTimers[seat]);
+    room.disconnectTimers[seat] = null;
+  }
+
+  if (kickedWs) {
+    sendJson(kickedWs, {
+      type: 'kicked',
+      roomCode: room.code,
+      reason: `Removed from room by ${actor.title || 'Staff'} (${actor.username})`,
+    });
+  }
+
+  room.players[seat] = null;
+  if (room.status === 'playing') {
+    room.status = 'waiting';
+    room.chess = new Chess();
+    room.totalPlies = 0;
+    room.drawOfferedBy = null;
+  }
+  broadcastRoomState(room, 'opponent_status');
+  return { ok: true };
+}
+
+function addPlayerToRoom(room, identifier, preferredSeat) {
+  const clean = String(identifier || '').trim();
+  if (!clean) return { error: 'Enter a username or email.' };
+
+  const user = clean.includes('@') ? db.findUserByEmail(clean) : db.findUserByUsername(clean);
+  if (!user) return { error: `Player "${clean}" not found.` };
+  if (user.banned) return { error: `Player "${user.username}" is banned.` };
+
+  let seat = preferredSeat === 'w' || preferredSeat === 'b' ? preferredSeat : null;
+  if (!seat) {
+    if (!room.players.w) seat = 'w';
+    else if (!room.players.b) seat = 'b';
+  }
+  if (!seat) return { error: 'Room already has two players.' };
+  if (room.players[seat]) return { error: `Seat ${seat.toUpperCase()} is already occupied.` };
+
+  const userWs = activeUserSockets.get(user.id) || null;
+  room.players[seat] = {
+    userId: user.id,
+    name: user.username,
+    elo: user.elo,
+    role: user.role,
+    title: user.title,
+    fairPlayAccepted: true,
+    banned: false,
+    muted: Boolean(user.muted),
+    isGuest: false,
+    ws: userWs && userWs.readyState === 1 ? userWs : null,
+  };
+
+  if (room.status === 'waiting' && room.players.w && room.players.b) {
+    startRoomGame(room);
+  } else {
+    broadcastRoomState(room, 'room_rejoined');
+  }
+  return { ok: true, seat, username: user.username };
+}
+
+app.get('/api/staff/rooms', (req, res) => {
+  const actor = getAuthenticatedUser(req);
+  if (!actor || (actor.role !== 'owner' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Owner or Admin privileges required.' });
+  }
+  const list = Array.from(rooms.values()).map((r) => ({
+    code: r.code,
+    status: r.status,
+    rated: r.rated,
+    plies: r.totalPlies ?? r.chess.history().length,
+    players: {
+      w: formatPlayerSummary(r.players.w),
+      b: formatPlayerSummary(r.players.b),
+    },
+  }));
+  return res.json({ rooms: list });
+});
+
+app.post('/api/staff/rooms/:code/kick', (req, res) => {
+  const actor = getAuthenticatedUser(req);
+  if (!actor || (actor.role !== 'owner' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Owner or Admin privileges required.' });
+  }
+  const room = rooms.get(String(req.params.code || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'Room not found.' });
+  const seat = req.body?.seat === 'b' ? 'b' : 'w';
+  const result = kickSeatFromRoom(room, seat, actor);
+  if (result.error) return res.status(400).json({ error: result.error });
+  return res.json({ ok: true });
+});
+
+app.post('/api/staff/rooms/:code/add-player', (req, res) => {
+  const actor = getAuthenticatedUser(req);
+  if (!actor || (actor.role !== 'owner' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Owner or Admin privileges required.' });
+  }
+  const room = rooms.get(String(req.params.code || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'Room not found.' });
+  const result = addPlayerToRoom(room, req.body?.identifier, req.body?.seat);
+  if (result.error) return res.status(400).json({ error: result.error });
+  return res.json(result);
+});
+
+app.post('/api/staff/rooms/:code/end', (req, res) => {
+  const actor = getAuthenticatedUser(req);
+  if (!actor || actor.role !== 'owner') {
+    return res.status(403).json({ error: 'Only the Owner can instantly end matches.' });
+  }
+  const room = rooms.get(String(req.params.code || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'Room not found.' });
+  const resCode = ['1-0', '0-1', '1/2-1/2'].includes(req.body?.result)
+    ? req.body.result
+    : '1/2-1/2';
+  room.forceRatedOnEnd = false;
+  finalizeGame(room, resCode, 'Match ended instantly by Owner');
+  return res.json({ ok: true });
+});
+
+app.post('/api/staff/rooms/:code/edit-board', (req, res) => {
+  const actor = getAuthenticatedUser(req);
+  if (!actor || actor.role !== 'owner') {
+    return res.status(403).json({ error: 'Only the Owner can add or remove pieces.' });
+  }
+  const room = rooms.get(String(req.params.code || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'Room not found.' });
+  if (room.status !== 'playing') {
+    return res.status(400).json({ error: 'Board edits are only allowed during a live match.' });
+  }
+  const square = String(req.body?.square || '').toLowerCase();
+  if (!/^[a-h][1-8]$/.test(square)) {
+    return res.status(400).json({ error: 'Invalid square (use a1–h8).' });
+  }
+  if (!room.exoticPieces) room.exoticPieces = {};
+  const existingStd = room.chess.get(square);
+  const existingExotic = room.exoticPieces[square] || null;
+  let editNotice = '';
+
+  if (req.body?.action === 'remove') {
+    if (!existingStd && !existingExotic) {
+      return res.status(400).json({ error: `No piece on ${square}.` });
+    }
+    if (existingStd?.type === 'k') {
+      return res.status(400).json({ error: 'Kings cannot be removed.' });
+    }
+    if (existingExotic) delete room.exoticPieces[square];
+    if (existingStd) room.chess.remove(square);
+    editNotice = `Owner removed piece from ${square}`;
+  } else {
+    const pieceType = String(req.body?.pieceType || 'm').toLowerCase();
+    const pieceColor = req.body?.color === 'b' ? 'b' : 'w';
+    if (existingStd?.type === 'k') {
+      return res.status(400).json({ error: 'Cannot overwrite a King.' });
+    }
+    if (EXOTIC_SYMBOLS.has(pieceType)) {
+      if (existingStd) room.chess.remove(square);
+      room.exoticPieces[square] = { type: pieceType, color: pieceColor };
+      const info = EXOTIC_PIECES[pieceType];
+      editNotice = `Owner spawned ${pieceColor === 'w' ? 'White' : 'Black'} ${info.name} (${info.combo}) on ${square}`;
+    } else if (STANDARD_SYMBOLS.has(pieceType) && pieceType !== 'k') {
+      delete room.exoticPieces[square];
+      room.chess.put({ type: pieceType, color: pieceColor }, square);
+      editNotice = `Owner placed ${pieceColor === 'w' ? 'White' : 'Black'} ${pieceType.toUpperCase()} on ${square}`;
+    } else {
+      return res.status(400).json({ error: 'Unsupported piece type.' });
+    }
+  }
+
+  broadcastRoomState(room, 'board_edited', { editNotice });
+  return res.json({ ok: true, fen: room.chess.fen(), exoticPieces: room.exoticPieces });
+});
+
+if (fs.existsSync(DIST_DIR)) {
+  app.use(express.static(DIST_DIR));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
+      return next();
+    }
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
+}
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws' });
+wss.on('error', () => {});
+
+wss.on('connection', (ws, req) => {
+  ws.isAlive = true;
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+  try {
+    const reqUrl = new URL(req.url || '/ws', 'http://localhost');
+    ws.authToken = reqUrl.searchParams.get('token');
+  } catch {
+    ws.authToken = null;
+  }
+  ws.lastChatAt = 0;
+
+  const trackSocketIdentity = () => {
+    const idn = resolveSocketIdentity(ws, null);
+    if (idn.userId) {
+      ws.trackedUserId = idn.userId;
+      activeUserSockets.set(idn.userId, ws);
+    }
+  };
+  trackSocketIdentity();
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      sendJson(ws, { type: 'error', message: 'Invalid JSON payload' });
+      return;
+    }
+
+    const type = msg.type;
+
+    if (type === 'ping') {
+      ws.isAlive = true;
+      sendJson(ws, { type: 'pong' });
+      return;
+    }
+
+    if (type === 'auth_identify') {
+      if (ws.trackedUserId && activeUserSockets.get(ws.trackedUserId) === ws) {
+        activeUserSockets.delete(ws.trackedUserId);
+      }
+      ws.authToken = msg.token || null;
+      trackSocketIdentity();
+      return;
+    }
+
+    if (type === 'create_room') {
+      cleanupClientRooms(ws);
+      const identity = resolveSocketIdentity(ws, msg);
+      if (identity.banned) {
+        sendJson(ws, { type: 'error', message: 'Your account has been banned from online play.' });
+        return;
+      }
+      const wantRated = Boolean(msg.rated);
+
+      if (wantRated && (identity.isGuest || !identity.fairPlayAccepted)) {
+        sendJson(ws, {
+          type: 'error',
+          message: 'Sign in and accept the Fair Play rules to host a Rated Elo game.',
+        });
+        return;
+      }
+
+      const code = generateRoomCode();
+      const pref =
+        msg.colorPref === 'w' || msg.colorPref === 'b'
+          ? msg.colorPref
+          : Math.random() < 0.5
+          ? 'w'
+          : 'b';
+      const timeControl = {
+        id: msg.timeControl?.id || 'rapid-10',
+        label: msg.timeControl?.label || '10 + 0 Rapid',
+        initialSeconds: Number(msg.timeControl?.initialSeconds ?? 600),
+        incrementSeconds: Number(msg.timeControl?.incrementSeconds ?? 0),
+      };
+
+      const playerObj = { ...identity, ws };
+      const room = {
+        code,
+        rated: wantRated,
+        chess: new Chess(),
+        exoticPieces: {},
+        status: 'waiting',
+        timeControl,
+        clocks: { w: timeControl.initialSeconds, b: timeControl.initialSeconds },
+        lastTickAt: Date.now(),
+        startedAt: Date.now(),
+        result: null,
+        reason: null,
+        drawOfferedBy: null,
+        eloUpdates: null,
+        rematchVotes: new Set(),
+        disconnectTimers: { w: null, b: null },
+        players: {
+          w: pref === 'w' ? playerObj : null,
+          b: pref === 'b' ? playerObj : null,
+        },
+      };
+      rooms.set(code, room);
+      broadcastRoomState(room, 'room_created');
+      return;
+    }
+
+    if (type === 'join_room') {
+      cleanupClientRooms(ws);
+      const code = String(msg.roomCode || '').trim().toUpperCase();
+      const room = rooms.get(code);
+      if (!room) {
+        sendJson(ws, { type: 'error', message: `Room "${code}" not found.` });
+        return;
+      }
+
+      const identity = resolveSocketIdentity(ws, msg);
+      if (identity.banned) {
+        sendJson(ws, { type: 'error', message: 'Your account has been banned from online play.' });
+        return;
+      }
+      if (room.rated && (identity.isGuest || !identity.fairPlayAccepted)) {
+        sendJson(ws, {
+          type: 'error',
+          message: 'This is a Rated Elo room. Sign in and accept Fair Play rules to join.',
+        });
+        return;
+      }
+
+      // Allow reconnecting to own seat if disconnected
+      let assignedColor = null;
+      if (identity.userId && room.players.w?.userId === identity.userId && !room.players.w.ws) {
+        assignedColor = 'w';
+      } else if (
+        identity.userId &&
+        room.players.b?.userId === identity.userId &&
+        !room.players.b.ws
+      ) {
+        assignedColor = 'b';
+      } else if (!room.players.w) assignedColor = 'w';
+      else if (!room.players.b) assignedColor = 'b';
+      else if (!room.players.w.ws) assignedColor = 'w';
+      else if (!room.players.b.ws) assignedColor = 'b';
+
+      if (!assignedColor) {
+        sendJson(ws, { type: 'error', message: `Room "${code}" is already full.` });
+        return;
+      }
+
+      if (room.disconnectTimers[assignedColor]) {
+        clearTimeout(room.disconnectTimers[assignedColor]);
+        room.disconnectTimers[assignedColor] = null;
+      }
+
+      room.players[assignedColor] = { ...identity, ws };
+      if (room.status === 'waiting' && room.players.w && room.players.b) {
+        startRoomGame(room);
+      } else {
+        broadcastRoomState(room, 'room_rejoined');
+      }
+      return;
+    }
+
+    if (type === 'quick_match') {
+      cleanupClientRooms(ws);
+      const identity = resolveSocketIdentity(ws, msg);
+      if (identity.banned) {
+        sendJson(ws, { type: 'error', message: 'Your account has been banned from online play.' });
+        return;
+      }
+      const wantRated = Boolean(msg.rated);
+
+      if (wantRated && (identity.isGuest || !identity.fairPlayAccepted)) {
+        sendJson(ws, {
+          type: 'error',
+          message: 'Sign in and accept the Fair Play rules to play Rated Quick Match.',
+        });
+        return;
+      }
+
+      const timeControl = {
+        id: msg.timeControl?.id || 'blitz-5',
+        label: msg.timeControl?.label || '5 + 0 Blitz',
+        initialSeconds: Number(msg.timeControl?.initialSeconds ?? 300),
+        incrementSeconds: Number(msg.timeControl?.incrementSeconds ?? 0),
+      };
+
+      const opponentIdx = quickMatchQueue.findIndex(
+        (entry) =>
+          entry.ws.readyState === 1 &&
+          entry.ws !== ws &&
+          entry.rated === wantRated &&
+          (!identity.userId || entry.identity.userId !== identity.userId)
+      );
+
+      if (opponentIdx !== -1) {
+        const opponent = quickMatchQueue.splice(opponentIdx, 1)[0];
+        const code = generateRoomCode();
+        const hostWhite = Math.random() < 0.5;
+        const room = {
+          code,
+          rated: wantRated,
+          chess: new Chess(),
+          exoticPieces: {},
+          status: 'playing',
+          timeControl: opponent.timeControl,
+          clocks: {
+            w: opponent.timeControl.initialSeconds,
+            b: opponent.timeControl.initialSeconds,
+          },
+          lastTickAt: Date.now(),
+          startedAt: Date.now(),
+          result: null,
+          reason: null,
+          drawOfferedBy: null,
+          eloUpdates: null,
+          rematchVotes: new Set(),
+          disconnectTimers: { w: null, b: null },
+          players: {
+            w: hostWhite ? { ...opponent.identity, ws: opponent.ws } : { ...identity, ws },
+            b: hostWhite ? { ...identity, ws } : { ...opponent.identity, ws: opponent.ws },
+          },
+        };
+        rooms.set(code, room);
+        startRoomGame(room);
+      } else {
+        quickMatchQueue.push({ ws, identity, rated: wantRated, timeControl });
+        sendJson(ws, { type: 'searching' });
+      }
+      return;
+    }
+
+    if (type === 'cancel_quick_match') {
+      removeFromQueue(ws);
+      sendJson(ws, { type: 'search_cancelled' });
+      return;
+    }
+
+    if (type === 'leave_room') {
+      cleanupClientRooms(ws);
+      return;
+    }
+
+    const code = String(msg.roomCode || '').trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) {
+      sendJson(ws, { type: 'error', message: 'Room not found.' });
+      return;
+    }
+
+    const senderColor =
+      room.players.w?.ws === ws ? 'w' : room.players.b?.ws === ws ? 'b' : null;
+    const callerIdentity = resolveSocketIdentity(ws, msg);
+
+    if (type === 'owner_edit_board') {
+      if (callerIdentity.role !== 'owner') {
+        sendJson(ws, { type: 'error', message: 'Only the Owner can add or remove pieces.' });
+        return;
+      }
+      if (room.status !== 'playing') {
+        sendJson(ws, { type: 'error', message: 'Board edits are only allowed during a live match.' });
+        return;
+      }
+      const square = String(msg.square || '').toLowerCase();
+      if (!/^[a-h][1-8]$/.test(square)) {
+        sendJson(ws, { type: 'error', message: 'Invalid square coordinate.' });
+        return;
+      }
+      if (!room.exoticPieces) room.exoticPieces = {};
+      const existingStd = room.chess.get(square);
+      const existingExotic = room.exoticPieces[square] || null;
+      let editNotice = '';
+
+      if (msg.action === 'remove') {
+        if (!existingStd && !existingExotic) {
+          sendJson(ws, { type: 'error', message: `No piece on ${square}.` });
+          return;
+        }
+        if (existingStd?.type === 'k') {
+          sendJson(ws, { type: 'error', message: 'Kings cannot be removed from the board.' });
+          return;
+        }
+        if (existingExotic) delete room.exoticPieces[square];
+        if (existingStd) room.chess.remove(square);
+        editNotice = `Owner removed piece from ${square}`;
+      } else if (msg.action === 'add') {
+        const pieceType = String(msg.pieceType || 'q').toLowerCase();
+        const pieceColor = msg.color === 'b' ? 'b' : 'w';
+        if (existingStd?.type === 'k') {
+          sendJson(ws, { type: 'error', message: 'Cannot overwrite a King.' });
+          return;
+        }
+        if (EXOTIC_SYMBOLS.has(pieceType)) {
+          if (existingStd) room.chess.remove(square);
+          room.exoticPieces[square] = { type: pieceType, color: pieceColor };
+          const info = EXOTIC_PIECES[pieceType];
+          editNotice = `Owner spawned ${pieceColor === 'w' ? 'White' : 'Black'} ${info.name} (${info.combo}) on ${square}`;
+        } else if (STANDARD_SYMBOLS.has(pieceType) && pieceType !== 'k') {
+          delete room.exoticPieces[square];
+          room.chess.put({ type: pieceType, color: pieceColor }, square);
+          editNotice = `Owner placed ${pieceColor === 'w' ? 'White' : 'Black'} ${pieceType.toUpperCase()} on ${square}`;
+        } else {
+          sendJson(ws, { type: 'error', message: 'Unsupported piece type.' });
+          return;
+        }
+      } else {
+        return;
+      }
+
+      broadcastRoomState(room, 'board_edited', { editNotice });
+      return;
+    }
+
+    if (type === 'owner_end_match') {
+      if (callerIdentity.role !== 'owner') {
+        sendJson(ws, { type: 'error', message: 'Only the Owner can instantly end matches.' });
+        return;
+      }
+      if (room.status !== 'playing') return;
+      let resCode = msg.result;
+      if (!['1-0', '0-1', '1/2-1/2'].includes(resCode)) {
+        resCode = senderColor === 'w' ? '1-0' : senderColor === 'b' ? '0-1' : '1/2-1/2';
+      }
+      room.forceRatedOnEnd = Boolean(msg.applyElo);
+      finalizeGame(room, resCode, 'Match ended instantly by Owner');
+      return;
+    }
+
+    if (type === 'staff_kick_player') {
+      if (callerIdentity.role !== 'owner' && callerIdentity.role !== 'admin') {
+        sendJson(ws, { type: 'error', message: 'Owner or Admin privileges required.' });
+        return;
+      }
+      const seat = msg.seat === 'b' ? 'b' : 'w';
+      const res = kickSeatFromRoom(room, seat, {
+        id: callerIdentity.userId,
+        role: callerIdentity.role,
+        title: callerIdentity.title,
+        username: callerIdentity.name,
+      });
+      if (res.error) sendJson(ws, { type: 'error', message: res.error });
+      return;
+    }
+
+    if (type === 'staff_add_player') {
+      if (callerIdentity.role !== 'owner' && callerIdentity.role !== 'admin') {
+        sendJson(ws, { type: 'error', message: 'Owner or Admin privileges required.' });
+        return;
+      }
+      const res = addPlayerToRoom(room, msg.identifier, msg.seat);
+      if (res.error) sendJson(ws, { type: 'error', message: res.error });
+      return;
+    }
+
+    if (!senderColor) {
+      sendJson(ws, { type: 'error', message: 'You are not a player in this room.' });
+      return;
+    }
+
+    if (type === 'make_move') {
+      if (room.status !== 'playing') return;
+      if (room.chess.turn() !== senderColor) {
+        sendJson(ws, { type: 'error', message: 'Not your turn.' });
+        return;
+      }
+
+      if (updateActiveClock(room)) return;
+
+      const applied = applyHybridMove(
+        room.chess.fen(),
+        room.exoticPieces || {},
+        msg.from,
+        msg.to,
+        msg.promotion || 'q'
+      );
+
+      if (!applied) {
+        sendJson(ws, { type: 'error', message: 'Illegal move rejected by server.' });
+        return;
+      }
+
+      room.chess = new Chess(applied.fen);
+      room.exoticPieces = applied.exoticPieces;
+      const moveResult = applied.move;
+
+      room.totalPlies = (room.totalPlies ?? 0) + 1;
+
+      if (
+        room.totalPlies > 1 &&
+        room.timeControl?.initialSeconds > 0 &&
+        room.timeControl?.incrementSeconds > 0
+      ) {
+        room.clocks[senderColor] += room.timeControl.incrementSeconds;
+      }
+      room.lastTickAt = Date.now();
+      room.drawOfferedBy = null;
+
+      if (applied.gameOver) {
+        broadcastRoomState(room, 'move_made', { lastMove: moveResult });
+        finalizeGame(room, applied.gameOver.result, applied.gameOver.reason);
+      } else {
+        broadcastRoomState(room, 'move_made', { lastMove: moveResult });
+      }
+      return;
+    }
+
+    if (type === 'resign') {
+      if (room.status !== 'playing') return;
+      const plies = room.totalPlies ?? room.chess.history().length;
+      if (plies < 2) {
+        finalizeGame(room, '*', 'Game aborted before move 2', true);
+      } else {
+        finalizeGame(
+          room,
+          senderColor === 'w' ? '0-1' : '1-0',
+          `${senderColor === 'w' ? 'White' : 'Black'} resigned`
+        );
+      }
+      return;
+    }
+
+    if (type === 'offer_draw') {
+      if (room.status !== 'playing') return;
+      room.drawOfferedBy = senderColor;
+      broadcastRoomState(room, 'draw_offered');
+      return;
+    }
+
+    if (type === 'respond_draw') {
+      if (room.status !== 'playing' || !room.drawOfferedBy || room.drawOfferedBy === senderColor) {
+        return;
+      }
+      if (msg.accept) {
+        room.drawOfferedBy = null;
+        finalizeGame(room, '1/2-1/2', 'Draw by mutual agreement');
+      } else {
+        room.drawOfferedBy = null;
+        broadcastRoomState(room, 'draw_declined');
+      }
+      return;
+    }
+
+    if (type === 'rematch_request') {
+      if (room.status !== 'ended') return;
+      room.rematchVotes.add(senderColor);
+      if (room.rematchVotes.size >= 2 && room.players.w?.ws && room.players.b?.ws) {
+        const prevW = room.players.w;
+        room.players.w = room.players.b;
+        room.players.b = prevW;
+        startRoomGame(room);
+      } else {
+        const opp = senderColor === 'w' ? room.players.b?.ws : room.players.w?.ws;
+        if (opp) sendJson(opp, { type: 'rematch_offered', by: senderColor });
+      }
+      return;
+    }
+
+    if (type === 'chat_message') {
+      const sender = room.players[senderColor];
+      const isStaff = sender?.role === 'owner' || sender?.role === 'admin';
+      if (!isStaff && sender?.muted) {
+        sendJson(ws, { type: 'error', message: 'You are muted and cannot send chat messages.' });
+        return;
+      }
+      const now = Date.now();
+      if (!isStaff && now - ws.lastChatAt < 750) {
+        sendJson(ws, { type: 'error', message: 'Chat rate limit: slow down slightly.' });
+        return;
+      }
+      ws.lastChatAt = now;
+      const text = isStaff ? String(msg.text || '').trim().slice(0, 240) : sanitizeChatText(msg.text);
+      if (!text) return;
+      const payload = {
+        type: 'chat_message',
+        senderColor,
+        senderName: sender?.name || senderColor.toUpperCase(),
+        senderTitle: sender?.title || null,
+        text,
+        ts: now,
+      };
+      if (room.players.w?.ws) sendJson(room.players.w.ws, payload);
+      if (room.players.b?.ws) sendJson(room.players.b.ws, payload);
+    }
+  });
+
+  ws.on('close', () => {
+    if (ws.trackedUserId && activeUserSockets.get(ws.trackedUserId) === ws) {
+      activeUserSockets.delete(ws.trackedUserId);
+    }
+    cleanupClientRooms(ws);
+  });
+});
+
+// Check active rooms once per second for clock timeout and opening abort
+const clockTimer = setInterval(() => {
+  for (const room of rooms.values()) {
+    if (room.status === 'playing') {
+      updateActiveClock(room);
+    }
+  }
+}, 1000);
+
+// Keep WebSockets alive through cloud proxies (Render, Railway, Cloudflare) while searching/waiting
+const heartbeatTimer = setInterval(() => {
+  for (const client of wss.clients) {
+    if (client.isAlive === false) {
+      client.terminate();
+      continue;
+    }
+    client.isAlive = false;
+    try {
+      client.ping();
+    } catch {
+      // ignore ping errors on closing socket
+    }
+  }
+}, 25_000);
+
+server.on('close', () => {
+  clearInterval(clockTimer);
+  clearInterval(heartbeatTimer);
+});
+
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.error(`Port ${PORT} is already in use — 3D Chess is likely already running at http://localhost:${PORT}`);
+    process.exit(0);
+  }
+  console.error('Server error:', err);
+  process.exit(1);
+});
+
+server.listen(PORT, () => {
+  console.log(`3D Chess server listening on http://localhost:${PORT}`);
+});

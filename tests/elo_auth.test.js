@@ -1,0 +1,264 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import WebSocket from 'ws';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SERVER_PATH = path.resolve(__dirname, '../server/index.js');
+const TEST_PORT = 3201;
+const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
+const WS_URL = `ws://127.0.0.1:${TEST_PORT}/ws`;
+
+function waitForServer(child) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Server start timeout')), 5000);
+    child.stdout.on('data', (chunk) => {
+      if (chunk.toString().includes('listening')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    child.stderr.on('data', (chunk) => console.error(chunk.toString()));
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Server exited early with code ${code}`));
+    });
+  });
+}
+
+function connectWs(token) {
+  return new Promise((resolve, reject) => {
+    const url = token ? `${WS_URL}?token=${encodeURIComponent(token)}` : WS_URL;
+    const ws = new WebSocket(url);
+    const queue = [];
+    const waiters = [];
+
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString());
+      if (waiters.length > 0) waiters.shift()(msg);
+      else queue.push(msg);
+    });
+
+    const nextMsg = (timeoutMs = 3000) =>
+      new Promise((res, rej) => {
+        if (queue.length > 0) return res(queue.shift());
+        const t = setTimeout(() => rej(new Error('WS message timeout')), timeoutMs);
+        waiters.push((msg) => {
+          clearTimeout(t);
+          res(msg);
+        });
+      });
+
+    ws.on('open', () => resolve({ ws, nextMsg }));
+    ws.on('error', reject);
+  });
+}
+
+test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Match Powers', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chess-test-'));
+  const tmpDb = path.join(tmpDir, 'db.json');
+  const tmpRoles = path.join(tmpDir, 'roles.config.json');
+  fs.writeFileSync(
+    tmpRoles,
+    JSON.stringify({ ownerEmails: ['js.jeev2k@gmail.com'], adminEmails: [] })
+  );
+
+  const child = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      ...process.env,
+      PORT: String(TEST_PORT),
+      CHESS_DB_PATH: tmpDb,
+      CHESS_ROLES_PATH: tmpRoles,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  t.after(() => {
+    child.kill();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await waitForServer(child);
+
+  // 1. Register Owner + regular Player
+  const ownerReg = await fetch(`${BASE_URL}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: 'js.jeev2k@gmail.com',
+      username: 'SupremeOwner',
+      password: 'password123',
+    }),
+  });
+  assert.equal(ownerReg.status, 201);
+  const ownerData = await ownerReg.json();
+  assert.equal(ownerData.user.role, 'owner');
+  assert.equal(ownerData.user.title, 'Owner');
+  assert.equal(ownerData.user.elo, 9999);
+  assert.equal(ownerData.user.fairPlayAccepted, true);
+
+  const playerReg = await fetch(`${BASE_URL}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: 'challenger@example.com',
+      username: 'Challenger1',
+      password: 'password123',
+    }),
+  });
+  assert.equal(playerReg.status, 201);
+  const playerData = await playerReg.json();
+  assert.equal(playerData.user.role, 'player');
+  assert.equal(playerData.user.elo, 1200);
+  assert.equal(playerData.user.fairPlayAccepted, false);
+
+  // 2. Fair play gate blocks regular player before acceptance, but NOT Owner
+  const wsPlayer = await connectWs(playerData.token);
+  wsPlayer.ws.send(JSON.stringify({ type: 'create_room', rated: true, colorPref: 'w' }));
+  const gateErr = await wsPlayer.nextMsg();
+  assert.equal(gateErr.type, 'error');
+  assert.match(gateErr.message, /Fair Play/i);
+
+  // Regular player accepts Fair Play
+  const fpRes = await fetch(`${BASE_URL}/api/auth/accept-fair-play`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${playerData.token}` },
+  });
+  assert.equal(fpRes.status, 200);
+
+  // 3. Owner creates a Rated room & Player joins; Owner stays 9999 Elo even after a rated loss
+  const wsOwner = await connectWs(ownerData.token);
+  wsOwner.ws.send(
+    JSON.stringify({
+      type: 'create_room',
+      rated: true,
+      colorPref: 'w',
+      timeControl: { id: 'blitz-5', label: '5 + 0 Blitz', initialSeconds: 300, incrementSeconds: 0 },
+    })
+  );
+  const created = await wsOwner.nextMsg();
+  assert.equal(created.type, 'room_created');
+  assert.equal(created.rated, true);
+
+  wsPlayer.ws.send(JSON.stringify({ type: 'join_room', roomCode: created.roomCode }));
+  await wsOwner.nextMsg();
+  await wsPlayer.nextMsg();
+
+  // Owner adds a White Amazon (Queen + Knight, 'm') on d5 mid-game and moves it via Knight-leap to f6!
+  wsOwner.ws.send(
+    JSON.stringify({
+      type: 'owner_edit_board',
+      roomCode: created.roomCode,
+      action: 'add',
+      square: 'd5',
+      pieceType: 'm',
+      color: 'w',
+    })
+  );
+  const edit1Owner = await wsOwner.nextMsg();
+  const edit1Player = await wsPlayer.nextMsg();
+  assert.equal(edit1Owner.type, 'board_edited');
+  assert.equal(edit1Player.type, 'board_edited');
+  assert.equal(edit1Owner.exoticPieces.d5.type, 'm');
+  assert.equal(edit1Owner.exoticPieces.d5.color, 'w');
+
+  // Move White Amazon from d5 to f6 (knight jump capture) — delivers check to Black King on e8!
+  wsOwner.ws.send(
+    JSON.stringify({
+      type: 'make_move',
+      roomCode: created.roomCode,
+      from: 'd5',
+      to: 'f6',
+    })
+  );
+  const moveExOwner = await wsOwner.nextMsg();
+  const moveExPlayer = await wsPlayer.nextMsg();
+  assert.equal(moveExOwner.type, 'move_made');
+  assert.equal(moveExPlayer.type, 'move_made');
+  assert.equal(moveExOwner.exoticPieces.f6.type, 'm');
+  assert.equal(moveExOwner.exoticPieces.d5, undefined);
+
+  // Regular player tries owner_edit_board and is rejected
+  wsPlayer.ws.send(
+    JSON.stringify({
+      type: 'owner_edit_board',
+      roomCode: created.roomCode,
+      action: 'remove',
+      square: 'd5',
+    })
+  );
+  const nonOwnerErr = await wsPlayer.nextMsg();
+  assert.equal(nonOwnerErr.type, 'error');
+  assert.match(nonOwnerErr.message, /Only the Owner/i);
+
+  // Owner instantly ends match in 1 click (0-1 for test) and keeps 9999 Elo
+  wsOwner.ws.send(
+    JSON.stringify({
+      type: 'owner_end_match',
+      roomCode: created.roomCode,
+      result: '0-1',
+      applyElo: true,
+    })
+  );
+  const overOwner = await wsOwner.nextMsg();
+  const overPlayer = await wsPlayer.nextMsg();
+  assert.equal(overOwner.type, 'game_over');
+  assert.equal(overOwner.reason, 'Match ended instantly by Owner');
+  assert.equal(overOwner.eloUpdates.w.after, 9999);
+  assert.equal(overOwner.eloUpdates.w.delta, 0);
+  assert.ok(overPlayer.eloUpdates.b.after >= 1200);
+
+  // 4. Owner promotes Challenger1 to Admin, Admin is blocked from Owner-only powers
+  const promRes = await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/admin`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${ownerData.token}`,
+    },
+    body: JSON.stringify({ makeAdmin: true }),
+  });
+  assert.equal(promRes.status, 200);
+  const promJson = await promRes.json();
+  assert.equal(promJson.user.role, 'admin');
+  assert.equal(promJson.user.title, 'Admin');
+
+  // Admin cannot promote another player or instant-end a room
+  const adminPromoteErr = await fetch(`${BASE_URL}/api/staff/users/${ownerData.user.id}/admin`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${playerData.token}`,
+    },
+    body: JSON.stringify({ makeAdmin: false }),
+  });
+  assert.equal(adminPromoteErr.status, 403);
+
+  // 5. Admin kicks cannot kick Owner, but Owner can kick Admin and add a player
+  const kickOwnerRes = await fetch(`${BASE_URL}/api/staff/rooms/${created.roomCode}/kick`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${playerData.token}`,
+    },
+    body: JSON.stringify({ seat: 'w' }),
+  });
+  assert.equal(kickOwnerRes.status, 400);
+
+  wsOwner.ws.send(
+    JSON.stringify({
+      type: 'staff_kick_player',
+      roomCode: created.roomCode,
+      seat: 'b',
+    })
+  );
+  const kickedMsg = await wsPlayer.nextMsg();
+  assert.equal(kickedMsg.type, 'kicked');
+
+  wsOwner.ws.close();
+  wsPlayer.ws.close();
+});

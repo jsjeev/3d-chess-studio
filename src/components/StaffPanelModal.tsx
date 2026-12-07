@@ -1,0 +1,643 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Ban,
+  Crown,
+  DoorOpen,
+  Microscope,
+  MinusCircle,
+  PlusCircle,
+  RefreshCw,
+  Shield,
+  ShieldCheck,
+  Sparkles,
+  UserMinus,
+  UserPlus,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  AnyPieceSymbol,
+  EXOTIC_PIECES,
+  ExoticPieceSymbol,
+  isExoticType,
+} from '../../shared/fairyPieces';
+import {
+  addRoomPlayerApi,
+  fetchStaffOverview,
+  fetchStaffRoomsApi,
+  kickRoomPlayerApi,
+  ownerEditRoomBoardApi,
+  ownerEndRoomApi,
+  resolveReportApi,
+  setUserAdminRoleApi,
+  setUserBanApi,
+  setUserEloApi,
+  setUserMuteApi,
+} from '../services/authClient';
+import {
+  FairPlayReport,
+  PlayerColor,
+  StaffRoomSummary,
+  UserProfile,
+} from '../types/chess';
+import { PieceSvg } from './PieceSvg';
+import { RoleBadge } from './RoleBadge';
+
+interface StaffPanelModalProps {
+  currentUser: UserProfile;
+  onRefreshSelf: () => void;
+  onLoadPgnInAnalysis: (pgn: string) => void;
+  onSpawnOnBoard: (
+    action: 'add' | 'remove',
+    square: string,
+    pieceType: Exclude<AnyPieceSymbol, 'k'>,
+    color: PlayerColor
+  ) => string | null;
+  onEnableClickToPlace: (
+    pieceType: Exclude<AnyPieceSymbol, 'k'>,
+    color: PlayerColor
+  ) => void;
+  onClose: () => void;
+}
+
+const ALL_SPAWN_OPTIONS: { type: Exclude<AnyPieceSymbol, 'k'>; label: string; group: 'exotic' | 'standard' }[] = [
+  { type: 'm', label: 'Amazon (Queen + Knight)', group: 'exotic' },
+  { type: 'a', label: 'Archbishop (Knight + Bishop)', group: 'exotic' },
+  { type: 'c', label: 'Chancellor (Rook + Knight)', group: 'exotic' },
+  { type: 'g', label: 'Royal Guard (King + Rook)', group: 'exotic' },
+  { type: 'u', label: 'Centaur (King + Knight)', group: 'exotic' },
+  { type: 'd', label: 'Dragon (King + Bishop)', group: 'exotic' },
+  { type: 'h', label: 'Nightrider (Super-Knight)', group: 'exotic' },
+  { type: 'q', label: 'Queen', group: 'standard' },
+  { type: 'r', label: 'Rook', group: 'standard' },
+  { type: 'b', label: 'Bishop', group: 'standard' },
+  { type: 'n', label: 'Knight', group: 'standard' },
+  { type: 'p', label: 'Pawn', group: 'standard' },
+];
+
+export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
+  currentUser,
+  onRefreshSelf,
+  onLoadPgnInAnalysis,
+  onSpawnOnBoard,
+  onEnableClickToPlace,
+  onClose,
+}) => {
+  const isOwner = currentUser.role === 'owner';
+  const [tab, setTab] = useState<'users' | 'rooms' | 'pieces' | 'reports'>('users');
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [reports, setReports] = useState<FairPlayReport[]>([]);
+  const [rooms, setRooms] = useState<StaffRoomSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [eloEdits, setEloEdits] = useState<Record<string, string>>({});
+  const [addTargetByRoom, setAddTargetByRoom] = useState<Record<string, string>>({});
+
+  // Piece Spawner inside Owner Panel
+  const [pieceType, setPieceType] = useState<Exclude<AnyPieceSymbol, 'k'>>('m');
+  const [pieceColor, setPieceColor] = useState<PlayerColor>('w');
+  const [targetSquare, setTargetSquare] = useState('d5');
+  const [selectedRoomCode, setSelectedRoomCode] = useState<string>('');
+
+  const loadAll = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [overview, roomRes] = await Promise.all([
+        fetchStaffOverview(),
+        fetchStaffRoomsApi(),
+      ]);
+      setUsers(overview.users);
+      setReports(overview.reports);
+      setRooms(roomRes.rooms);
+      if (roomRes.rooms.length > 0 && !selectedRoomCode) {
+        const playingRoom = roomRes.rooms.find((r) => r.status === 'playing') || roomRes.rooms[0];
+        setSelectedRoomCode(playingRoom.code);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load staff data.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const handleAction = async (fn: () => Promise<unknown>) => {
+    setError(null);
+    setNotice(null);
+    try {
+      await fn();
+      await loadAll();
+      onRefreshSelf();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed.');
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="dialog-modal wide-modal"
+        style={{ width: 'min(700px, 96vw)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="dialog-header">
+          <div className="inline-flex-center" style={{ gap: 8 }}>
+            {isOwner ? <Crown size={18} color="#fbbf24" /> : <Shield size={18} color="#c4b5fd" />}
+            <h3 style={{ margin: 0 }}>
+              {isOwner ? 'Owner Command Center' : 'Admin Moderation Panel'}
+            </h3>
+            <RoleBadge role={currentUser.role} title={currentUser.title} />
+          </div>
+          <div className="inline-flex-center" style={{ gap: 6 }}>
+            <button type="button" className="icon-btn" onClick={loadAll} title="Refresh">
+              <RefreshCw size={14} />
+            </button>
+            <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+
+        <div className="muted-text">
+          {isOwner
+            ? 'Owner Powers: Elo 9999 • Exempt from Fair Play • Promote Admins • Spawn Exotic/Standard Pieces • Instant End Match • Kick/Add/Mute/Ban.'
+            : 'Admin Powers: Exempt from Fair Play • Kick/Add Players in Rooms • Mute/Ban Regular Players • Review Fair Play Reports.'}
+        </div>
+
+        <div
+          className="subtab-row"
+          style={{ gridTemplateColumns: isOwner ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)' }}
+        >
+          <button
+            type="button"
+            className={`subtab-btn ${tab === 'users' ? 'is-active' : ''}`}
+            onClick={() => setTab('users')}
+          >
+            Players ({users.length})
+          </button>
+          <button
+            type="button"
+            className={`subtab-btn ${tab === 'rooms' ? 'is-active' : ''}`}
+            onClick={() => setTab('rooms')}
+          >
+            Live Rooms ({rooms.length})
+          </button>
+          {isOwner && (
+            <button
+              type="button"
+              className={`subtab-btn ${tab === 'pieces' ? 'is-active' : ''}`}
+              onClick={() => setTab('pieces')}
+            >
+              <Sparkles size={12} /> Add Pieces
+            </button>
+          )}
+          <button
+            type="button"
+            className={`subtab-btn ${tab === 'reports' ? 'is-active' : ''}`}
+            onClick={() => setTab('reports')}
+          >
+            Reports ({reports.filter((r) => r.status === 'open').length})
+          </button>
+        </div>
+
+        {error && <div className="error-text">{error}</div>}
+        {notice && <div className="accepted-pill">{notice}</div>}
+
+        {loading ? (
+          <div className="empty-state">Loading staff data...</div>
+        ) : (
+          <>
+            {tab === 'users' && (
+              <div className="staff-scroll-list">
+                {users.length === 0 ? (
+                  <div className="empty-state">No registered users yet.</div>
+                ) : (
+                  users.map((u) => {
+                    const canModerate =
+                      u.role !== 'owner' && (isOwner || u.role === 'player');
+                    return (
+                      <div key={u.id} className="staff-row-card">
+                        <div className="staff-row-top">
+                          <div className="inline-flex-center" style={{ gap: 6, flexWrap: 'wrap' }}>
+                            <strong>{u.username}</strong>
+                            <RoleBadge role={u.role} title={u.title} />
+                            <span className="muted-text">({u.email})</span>
+                            {u.banned && <span className="status-tag-danger">BANNED</span>}
+                            {u.muted && <span className="status-tag-warn">MUTED</span>}
+                          </div>
+                          <span className="leader-elo">{u.elo} Elo</span>
+                        </div>
+
+                        <div className="staff-actions-bar">
+                          {isOwner && u.role !== 'owner' && (
+                            <button
+                              type="button"
+                              className={`btn-xs ${
+                                u.role === 'admin' ? 'btn-danger' : 'btn-primary'
+                              }`}
+                              onClick={() =>
+                                handleAction(() =>
+                                  setUserAdminRoleApi(u.id, u.role !== 'admin')
+                                )
+                              }
+                            >
+                              <ShieldCheck size={12} />{' '}
+                              {u.role === 'admin' ? 'Remove Admin' : 'Make Admin'}
+                            </button>
+                          )}
+
+                          {isOwner && u.role !== 'owner' && (
+                            <div className="inline-flex-center" style={{ gap: 4 }}>
+                              <input
+                                type="number"
+                                className="elo-mini-input"
+                                min={100}
+                                max={9999}
+                                placeholder={String(u.elo)}
+                                value={eloEdits[u.id] ?? ''}
+                                onChange={(e) =>
+                                  setEloEdits((p) => ({ ...p, [u.id]: e.target.value }))
+                                }
+                              />
+                              <button
+                                type="button"
+                                className="btn-xs btn-secondary"
+                                onClick={() =>
+                                  handleAction(() =>
+                                    setUserEloApi(
+                                      u.id,
+                                      Number(eloEdits[u.id] || u.elo)
+                                    )
+                                  )
+                                }
+                              >
+                                Set Elo
+                              </button>
+                            </div>
+                          )}
+
+                          {canModerate && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn-xs btn-secondary"
+                                onClick={() =>
+                                  handleAction(() => setUserMuteApi(u.id, !u.muted))
+                                }
+                              >
+                                <VolumeX size={12} /> {u.muted ? 'Unmute' : 'Mute'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-xs btn-danger"
+                                onClick={() =>
+                                  handleAction(() => setUserBanApi(u.id, !u.banned))
+                                }
+                              >
+                                <Ban size={12} /> {u.banned ? 'Unban' : 'Ban'}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {tab === 'rooms' && (
+              <div className="staff-scroll-list">
+                {rooms.length === 0 ? (
+                  <div className="empty-state">No active online rooms right now.</div>
+                ) : (
+                  rooms.map((r) => (
+                    <div key={r.code} className="staff-row-card">
+                      <div className="staff-row-top">
+                        <div className="inline-flex-center" style={{ gap: 8 }}>
+                          <strong className="room-code-mini">{r.code}</strong>
+                          <span className="result-pill">{r.status.toUpperCase()}</span>
+                          <span className="muted-text">
+                            {r.rated ? 'Rated' : 'Casual'} • {r.plies} plies
+                          </span>
+                        </div>
+                        {isOwner && r.status === 'playing' && (
+                          <div className="inline-flex-center" style={{ gap: 4 }}>
+                            <button
+                              type="button"
+                              className="btn-xs btn-danger"
+                              onClick={() =>
+                                handleAction(() => ownerEndRoomApi(r.code, '1-0'))
+                              }
+                            >
+                              End 1-0
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-xs btn-danger"
+                              onClick={() =>
+                                handleAction(() => ownerEndRoomApi(r.code, '1/2-1/2'))
+                              }
+                            >
+                              End Draw
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-xs btn-danger"
+                              onClick={() =>
+                                handleAction(() => ownerEndRoomApi(r.code, '0-1'))
+                              }
+                            >
+                              End 0-1
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="staff-seats-row">
+                        <div className="seat-pill">
+                          <span>W: {r.players.w ? r.players.w.name : 'Empty'}</span>
+                          {r.players.w && (
+                            <button
+                              type="button"
+                              className="btn-xs btn-danger"
+                              onClick={() =>
+                                handleAction(() => kickRoomPlayerApi(r.code, 'w'))
+                              }
+                            >
+                              <UserMinus size={11} /> Kick
+                            </button>
+                          )}
+                        </div>
+                        <div className="seat-pill">
+                          <span>B: {r.players.b ? r.players.b.name : 'Empty'}</span>
+                          {r.players.b && (
+                            <button
+                              type="button"
+                              className="btn-xs btn-danger"
+                              onClick={() =>
+                                handleAction(() => kickRoomPlayerApi(r.code, 'b'))
+                              }
+                            >
+                              <UserMinus size={11} /> Kick
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {(!r.players.w || !r.players.b) && (
+                        <div className="chat-input-row">
+                          <input
+                            type="text"
+                            className="text-input"
+                            placeholder="Add player (username or email)..."
+                            value={addTargetByRoom[r.code] ?? ''}
+                            onChange={(e) =>
+                              setAddTargetByRoom((p) => ({ ...p, [r.code]: e.target.value }))
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn-xs btn-primary"
+                            onClick={() =>
+                              handleAction(() =>
+                                addRoomPlayerApi(r.code, addTargetByRoom[r.code] ?? '')
+                              )
+                            }
+                          >
+                            <UserPlus size={12} /> Add
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {tab === 'pieces' && isOwner && (
+              <div className="staff-scroll-list">
+                <div className="staff-row-card">
+                  <div className="card-title" style={{ color: '#fbbf24' }}>
+                    <span>Choose Piece (Exotic & Standard)</span>
+                    <div className="segmented-3" style={{ gridTemplateColumns: '1fr 1fr', width: 140 }}>
+                      <button
+                        type="button"
+                        className={`seg-btn ${pieceColor === 'w' ? 'is-active' : ''}`}
+                        onClick={() => setPieceColor('w')}
+                      >
+                        White
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${pieceColor === 'b' ? 'is-active' : ''}`}
+                        onClick={() => setPieceColor('b')}
+                      >
+                        Black
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="piece-palette-grid">
+                    {ALL_SPAWN_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.type}
+                        type="button"
+                        className={`piece-palette-btn ${pieceType === opt.type ? 'is-active' : ''}`}
+                        onClick={() => setPieceType(opt.type)}
+                      >
+                        <span className="piece-palette-icon">
+                          <PieceSvg type={opt.type} color={pieceColor} />
+                        </span>
+                        <span className="piece-palette-text">
+                          <strong>
+                            {isExoticType(opt.type)
+                              ? EXOTIC_PIECES[opt.type as ExoticPieceSymbol].name
+                              : opt.label}
+                          </strong>
+                          {isExoticType(opt.type) && (
+                            <small>{EXOTIC_PIECES[opt.type as ExoticPieceSymbol].combo}</small>
+                          )}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {isExoticType(pieceType) && (
+                    <div className="exotic-preview-row">
+                      <span className="exotic-preview-icon">
+                        <PieceSvg type={pieceType} color={pieceColor} />
+                      </span>
+                      <span className="muted-text">
+                        <strong>{EXOTIC_PIECES[pieceType].name} ({EXOTIC_PIECES[pieceType].combo}):</strong>{' '}
+                        {EXOTIC_PIECES[pieceType].description}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="btn-row" style={{ marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        onEnableClickToPlace(pieceType, pieceColor);
+                        onClose();
+                      }}
+                    >
+                      <PlusCircle size={14} /> Click Any Square on 3D Board to Place
+                    </button>
+                  </div>
+
+                  <div className="divider-line">
+                    <span>or place / remove by square coordinate</span>
+                  </div>
+
+                  <div className="chat-input-row">
+                    <input
+                      type="text"
+                      className="text-input"
+                      style={{ width: 84, flex: 'none' }}
+                      maxLength={2}
+                      placeholder="d5"
+                      value={targetSquare}
+                      onChange={(e) => setTargetSquare(e.target.value.toLowerCase())}
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => {
+                        setError(null);
+                        const err = onSpawnOnBoard('add', targetSquare, pieceType, pieceColor);
+                        if (err) setError(err);
+                        else setNotice(`Placed piece on ${targetSquare}!`);
+                      }}
+                    >
+                      <PlusCircle size={13} /> Spawn on {targetSquare || 'sq'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-danger"
+                      onClick={() => {
+                        setError(null);
+                        const err = onSpawnOnBoard('remove', targetSquare, pieceType, pieceColor);
+                        if (err) setError(err);
+                        else setNotice(`Removed piece from ${targetSquare}!`);
+                      }}
+                    >
+                      <MinusCircle size={13} /> Remove {targetSquare || 'sq'}
+                    </button>
+                  </div>
+
+                  {rooms.some((r) => r.status === 'playing') && (
+                    <>
+                      <div className="divider-line">
+                        <span>or edit a live online room directly</span>
+                      </div>
+                      <div className="chat-input-row">
+                        <select
+                          className="control-select"
+                          value={selectedRoomCode}
+                          onChange={(e) => setSelectedRoomCode(e.target.value)}
+                        >
+                          {rooms
+                            .filter((r) => r.status === 'playing')
+                            .map((r) => (
+                              <option key={r.code} value={r.code}>
+                                Room {r.code} ({r.players.w?.name || 'W'} vs {r.players.b?.name || 'B'})
+                              </option>
+                            ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={() =>
+                            handleAction(async () => {
+                              await ownerEditRoomBoardApi(selectedRoomCode, {
+                                action: 'add',
+                                square: targetSquare,
+                                pieceType,
+                                color: pieceColor,
+                              });
+                              setNotice(`Spawned in room ${selectedRoomCode} on ${targetSquare}!`);
+                            })
+                          }
+                        >
+                          Spawn in Room
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {tab === 'reports' && (
+              <div className="staff-scroll-list">
+                {reports.length === 0 ? (
+                  <div className="empty-state">No fair play reports submitted.</div>
+                ) : (
+                  reports.map((rep) => (
+                    <div key={rep.id} className="staff-row-card">
+                      <div className="staff-row-top">
+                        <strong>
+                          {rep.reportedName}{' '}
+                          <span className="muted-text">reported by {rep.reporterName}</span>
+                        </strong>
+                        <span className="result-pill">{rep.status.toUpperCase()}</span>
+                      </div>
+                      <div className="muted-text">
+                        {rep.reason} {rep.details ? `— ${rep.details}` : ''}
+                      </div>
+                      <div className="staff-actions-bar">
+                        {rep.pgn && (
+                          <button
+                            type="button"
+                            className="btn-xs btn-secondary"
+                            onClick={() => {
+                              onLoadPgnInAnalysis(rep.pgn);
+                              onClose();
+                            }}
+                          >
+                            <Microscope size={12} /> Analyze PGN
+                          </button>
+                        )}
+                        {rep.status === 'open' && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-xs btn-primary"
+                              onClick={() =>
+                                handleAction(() => resolveReportApi(rep.id, 'resolved'))
+                              }
+                            >
+                              <DoorOpen size={12} /> Resolve
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-xs btn-secondary"
+                              onClick={() =>
+                                handleAction(() => resolveReportApi(rep.id, 'dismissed'))
+                              }
+                            >
+                              Dismiss
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
