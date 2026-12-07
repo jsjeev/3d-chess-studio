@@ -83,8 +83,21 @@ const DIAG_DELTAS = [
 
 const ALL_KING_DELTAS = [...ORTHO_DELTAS, ...DIAG_DELTAS];
 
+export function createSafeChess(fen) {
+  if (!fen) return new Chess();
+  try {
+    return new Chess(fen);
+  } catch {
+    try {
+      return new Chess(fen, { skipValidation: true });
+    } catch {
+      return new Chess();
+    }
+  }
+}
+
 export function buildUnifiedGrid(fen, exoticPieces = {}) {
-  const chess = new Chess(fen);
+  const chess = createSafeChess(fen);
   const board = chess.board();
   const grid = Array.from({ length: 8 }, () => new Array(8).fill(null));
 
@@ -390,18 +403,22 @@ function getPseudoMovesForPiece(grid, fenParts, r, c, piece) {
 export function getHybridLegalMoves(fen, exoticPieces = {}, square = null) {
   const hasExotic = exoticPieces && Object.keys(exoticPieces).length > 0;
   if (!hasExotic) {
-    const c = new Chess(fen);
-    const list = square ? c.moves({ square, verbose: true }) : c.moves({ verbose: true });
-    return list.map((m) => ({
-      from: m.from,
-      to: m.to,
-      piece: m.piece,
-      color: m.color,
-      captured: m.captured || null,
-      promotion: m.promotion || null,
-      san: m.san,
-      flags: m.flags,
-    }));
+    try {
+      const c = new Chess(fen);
+      const list = square ? c.moves({ square, verbose: true }) : c.moves({ verbose: true });
+      return list.map((m) => ({
+        from: m.from,
+        to: m.to,
+        piece: m.piece,
+        color: m.color,
+        captured: m.captured || null,
+        promotion: m.promotion || null,
+        san: m.san,
+        flags: m.flags,
+      }));
+    } catch {
+      // Fall through to hybrid generator when an extreme board power creates a non-standard FEN
+    }
   }
 
   const { chess, grid } = buildUnifiedGrid(fen, exoticPieces);
@@ -419,6 +436,7 @@ export function getHybridLegalMoves(fen, exoticPieces = {}, square = null) {
 
       const pseudo = getPseudoMovesForPiece(grid, fenParts, r, c, p);
       for (const m of pseudo) {
+        if (m.captured === 'k') continue;
         const nextGrid = cloneGrid(grid);
         const [fr, fc] = squareToRC(m.from);
         const [tr, tc] = squareToRC(m.to);
@@ -473,30 +491,31 @@ function buildSan(move, isCheck, isMate) {
 export function applyHybridMove(fen, exoticPieces = {}, from, to, promotion = 'q') {
   const hasExotic = exoticPieces && Object.keys(exoticPieces).length > 0;
   if (!hasExotic) {
-    const chess = new Chess(fen);
     try {
+      const chess = new Chess(fen);
       const moved = chess.move({ from, to, promotion });
-      if (!moved) return null;
-      let gameOver = null;
-      if (chess.isCheckmate()) {
-        gameOver = { result: chess.turn() === 'w' ? '0-1' : '1-0', reason: 'Checkmate' };
-      } else if (chess.isStalemate()) {
-        gameOver = { result: '1/2-1/2', reason: 'Stalemate' };
-      } else if (chess.isThreefoldRepetition()) {
-        gameOver = { result: '1/2-1/2', reason: 'Threefold repetition' };
-      } else if (chess.isInsufficientMaterial()) {
-        gameOver = { result: '1/2-1/2', reason: 'Insufficient material' };
-      } else if (chess.isDraw()) {
-        gameOver = { result: '1/2-1/2', reason: 'Draw' };
+      if (moved) {
+        let gameOver = null;
+        if (chess.isCheckmate()) {
+          gameOver = { result: chess.turn() === 'w' ? '0-1' : '1-0', reason: 'Checkmate' };
+        } else if (chess.isStalemate()) {
+          gameOver = { result: '1/2-1/2', reason: 'Stalemate' };
+        } else if (chess.isThreefoldRepetition()) {
+          gameOver = { result: '1/2-1/2', reason: 'Threefold repetition' };
+        } else if (chess.isInsufficientMaterial()) {
+          gameOver = { result: '1/2-1/2', reason: 'Insufficient material' };
+        } else if (chess.isDraw()) {
+          gameOver = { result: '1/2-1/2', reason: 'Draw' };
+        }
+        return {
+          fen: chess.fen(),
+          exoticPieces: {},
+          move: moved,
+          gameOver,
+        };
       }
-      return {
-        fen: chess.fen(),
-        exoticPieces: {},
-        move: moved,
-        gameOver,
-      };
     } catch {
-      return null;
+      // Fall through to hybrid handler if extreme powers caused non-standard FEN
     }
   }
 

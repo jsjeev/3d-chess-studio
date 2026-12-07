@@ -1,8 +1,27 @@
-import React, { useMemo } from 'react';
-import { Chess, Square } from 'chess.js';
-import { AnyPieceSymbol, ExoticPieceMap } from '../../shared/fairyPieces';
-import { BoardTheme, PlayerColor } from '../types/chess';
+import React, { useMemo, useRef } from 'react';
+import { Square } from 'chess.js';
+import { AnyPieceSymbol, createSafeChess, ExoticPieceMap } from '../../shared/fairyPieces';
+import { AnnotationColor, BoardAnnotationArrow, BoardTheme, PlayerColor } from '../types/chess';
 import { PieceSvg } from './PieceSvg';
+
+export const ANNOTATION_HEX: Record<AnnotationColor, string> = {
+  red: '#eb6150',
+  green: '#81b64c',
+  blue: '#52b0df',
+  yellow: '#f7c631',
+};
+
+export function getAnnotationColorFromEvent(e: {
+  shiftKey?: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+}): AnnotationColor {
+  if (e.shiftKey) return 'green';
+  if (e.altKey) return 'blue';
+  if (e.ctrlKey || e.metaKey) return 'yellow';
+  return 'red';
+}
 
 interface ChessBoard2DProps {
   fen: string;
@@ -14,8 +33,13 @@ interface ChessBoard2DProps {
   lastMove: { from: string; to: string } | null;
   checkSquare: Square | null;
   bestMoveArrow: { from: string; to: string } | null;
+  highlightedSquares?: Record<string, AnnotationColor>;
+  drawnArrows?: BoardAnnotationArrow[];
   interactive: boolean;
   onSquareClick: (square: Square) => void;
+  onToggleHighlight?: (square: string, color: AnnotationColor) => void;
+  onToggleArrow?: (from: string, to: string, color: AnnotationColor) => void;
+  onClearAnnotations?: () => void;
 }
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
@@ -31,11 +55,18 @@ export const ChessBoard2D: React.FC<ChessBoard2DProps> = ({
   lastMove,
   checkSquare,
   bestMoveArrow,
+  highlightedSquares = {},
+  drawnArrows = [],
   interactive,
   onSquareClick,
+  onToggleHighlight,
+  onToggleArrow,
+  onClearAnnotations,
 }) => {
+  const rightDownSqRef = useRef<string | null>(null);
+
   const piecesMap = useMemo(() => {
-    const chess = new Chess(fen);
+    const chess = createSafeChess(fen);
     const board = chess.board();
     const map = new Map<Square, { type: AnyPieceSymbol; color: 'w' | 'b' }>();
     for (let r = 0; r < 8; r++) {
@@ -75,13 +106,54 @@ export const ChessBoard2D: React.FC<ChessBoard2DProps> = ({
     };
   };
 
+  const getSquareFromPoint = (clientX: number, clientY: number): string | null => {
+    const el = document.elementFromPoint(clientX, clientY);
+    const sqBtn = el?.closest('[data-square]') as HTMLElement | null;
+    return sqBtn?.dataset.square || null;
+  };
+
+  const allArrows: { from: string; to: string; hex: string; key: string }[] = [
+    ...drawnArrows.map((a, idx) => ({
+      from: a.from,
+      to: a.to,
+      hex: ANNOTATION_HEX[a.color],
+      key: `drawn-${idx}-${a.from}-${a.to}-${a.color}`,
+    })),
+    ...(bestMoveArrow
+      ? [{ from: bestMoveArrow.from, to: bestMoveArrow.to, hex: '#22c55e', key: 'best-move' }]
+      : []),
+  ];
+
   return (
-    <div className="board-2d-stage" aria-label="2D Chess Board">
-      <div
-        className="board-2d-frame"
-        style={{ backgroundColor: theme.frameColor }}
-      >
-        <div className="board-2d-grid-wrap">
+    <div
+      className="board-2d-stage"
+      aria-label="2D Chess Board"
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <div className="board-2d-frame" style={{ backgroundColor: theme.frameColor }}>
+        <div
+          className="board-2d-grid-wrap"
+          onPointerDown={(e) => {
+            if (e.button === 2) {
+              rightDownSqRef.current = getSquareFromPoint(e.clientX, e.clientY);
+            } else if (e.button === 0) {
+              onClearAnnotations?.();
+            }
+          }}
+          onPointerUp={(e) => {
+            if (e.button !== 2) return;
+            const fromSq = rightDownSqRef.current;
+            rightDownSqRef.current = null;
+            if (!fromSq) return;
+            const toSq = getSquareFromPoint(e.clientX, e.clientY) || fromSq;
+            const color = getAnnotationColorFromEvent(e);
+            if (fromSq === toSq) {
+              onToggleHighlight?.(fromSq, color);
+            } else {
+              onToggleArrow?.(fromSq, toSq, color);
+            }
+          }}
+        >
           <div className="mini-board-grid">
             {displayRanks.map((rank, rowIdx) =>
               displayFiles.map((file, colIdx) => {
@@ -93,6 +165,7 @@ export const ChessBoard2D: React.FC<ChessBoard2DProps> = ({
                 const isSelected = selectedSquare === sq;
                 const isLast = lastMove && (lastMove.from === sq || lastMove.to === sq);
                 const isCheck = checkSquare === sq;
+                const hlColor = highlightedSquares[sq];
                 const legalCapture = legalMap.get(sq);
                 const hasLegalDot = legalMap.has(sq);
 
@@ -100,8 +173,10 @@ export const ChessBoard2D: React.FC<ChessBoard2DProps> = ({
                   <button
                     key={sq}
                     type="button"
-                    disabled={!interactive}
-                    onClick={() => interactive && onSquareClick(sq)}
+                    data-square={sq}
+                    onClick={() => {
+                      if (interactive) onSquareClick(sq);
+                    }}
                     className={`mini-square ${isSelected ? 'is-selected' : ''} ${
                       isLast ? 'is-last' : ''
                     } ${isCheck ? 'is-check' : ''}`}
@@ -110,6 +185,12 @@ export const ChessBoard2D: React.FC<ChessBoard2DProps> = ({
                     }}
                     title={sq}
                   >
+                    {hlColor && (
+                      <span
+                        className="square-annotation-overlay"
+                        style={{ backgroundColor: ANNOTATION_HEX[hlColor] }}
+                      />
+                    )}
                     {colIdx === 0 && (
                       <span
                         className="board2d-coord board2d-coord-rank"
@@ -141,37 +222,62 @@ export const ChessBoard2D: React.FC<ChessBoard2DProps> = ({
             )}
           </div>
 
-          {bestMoveArrow && (
+          {allArrows.length > 0 && (
             <svg className="mini-arrow-overlay" viewBox="0 0 100 100">
               <defs>
+                {(['red', 'green', 'blue', 'yellow'] as AnnotationColor[]).map((c) => (
+                  <marker
+                    key={c}
+                    id={`board2d-arrow-${c}`}
+                    markerWidth="4"
+                    markerHeight="4"
+                    refX="2.4"
+                    refY="2"
+                    orient="auto"
+                  >
+                    <path d="M0,0 L4,2 L0,4 Z" fill={ANNOTATION_HEX[c]} />
+                  </marker>
+                ))}
                 <marker
-                  id="board2d-best-arrow"
+                  id="board2d-arrow-best"
                   markerWidth="4"
                   markerHeight="4"
-                  refX="2.5"
+                  refX="2.4"
                   refY="2"
                   orient="auto"
                 >
                   <path d="M0,0 L4,2 L0,4 Z" fill="#22c55e" />
                 </marker>
               </defs>
-              {(() => {
-                const p1 = squareToPercent(bestMoveArrow.from);
-                const p2 = squareToPercent(bestMoveArrow.to);
+              {allArrows.map((arr) => {
+                const p1 = squareToPercent(arr.from);
+                const p2 = squareToPercent(arr.to);
+                const dx = p2.x - p1.x;
+                const dy = p2.y - p1.y;
+                const len = Math.hypot(dx, dy) || 1;
+                const ux = dx / len;
+                const uy = dy / len;
+                const markerKey =
+                  arr.key === 'best-move'
+                    ? 'best'
+                    : (Object.keys(ANNOTATION_HEX).find(
+                        (k) => ANNOTATION_HEX[k as AnnotationColor] === arr.hex
+                      ) ?? 'red');
                 return (
                   <line
-                    x1={p1.x}
-                    y1={p1.y}
-                    x2={p2.x}
-                    y2={p2.y}
-                    stroke="#22c55e"
-                    strokeWidth="2.4"
-                    strokeOpacity="0.9"
+                    key={arr.key}
+                    x1={p1.x + ux * 1.4}
+                    y1={p1.y + uy * 1.4}
+                    x2={p2.x - ux * 2.2}
+                    y2={p2.y - uy * 2.2}
+                    stroke={arr.hex}
+                    strokeWidth="2.3"
+                    strokeOpacity="0.86"
                     strokeLinecap="round"
-                    markerEnd="url(#board2d-best-arrow)"
+                    markerEnd={`url(#board2d-arrow-${markerKey})`}
                   />
                 );
-              })()}
+              })}
             </svg>
           )}
         </div>

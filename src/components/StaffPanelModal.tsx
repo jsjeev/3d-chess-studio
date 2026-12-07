@@ -29,6 +29,7 @@ import {
   canAssignRole,
   canModerateTarget,
   getRolePermissions,
+  getRoleRank,
   ROLE_TITLES,
 } from '../../shared/roles';
 import {
@@ -73,6 +74,11 @@ interface StaffPanelModalProps {
     pieceType: Exclude<AnyPieceSymbol, 'k'>,
     color: PlayerColor
   ) => void;
+  onRoleChangeEffect?: (
+    direction: 'promoted' | 'demoted',
+    username: string,
+    newTitle: string
+  ) => void;
   onClose: () => void;
 }
 
@@ -98,10 +104,12 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
   onSpawnOnBoard,
   onTriggerLocalPower,
   onEnableClickToPlace,
+  onRoleChangeEffect,
   onClose,
 }) => {
   const perms = getRolePermissions(currentUser.role);
   const isOwner = perms.isOwner;
+  const isCoOwner = currentUser.role === 'co_owner';
   const tier = perms.superAdminTier;
   const [tab, setTab] = useState<'users' | 'rooms' | 'pieces' | 'reports'>('users');
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -170,6 +178,8 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
           <div className="inline-flex-center" style={{ gap: 8 }}>
             {isOwner ? (
               <Crown size={18} color="#fbbf24" />
+            ) : isCoOwner ? (
+              <Crown size={18} color="#fdba74" />
             ) : tier === 3 ? (
               <Flame size={18} color="#fb7185" />
             ) : tier === 2 ? (
@@ -182,6 +192,8 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
             <h3 style={{ margin: 0 }}>
               {isOwner
                 ? 'Owner Command Center'
+                : isCoOwner
+                ? 'Co-Owner Command Center'
                 : tier > 0
                 ? `Super Admin T${tier} Command Center`
                 : 'Admin Moderation Panel'}
@@ -199,8 +211,8 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
         </div>
 
         <div className="muted-text">
-          {isOwner
-            ? 'Extreme Owner Powers: Elo 9999 • Promote Super Admins T1-T3 & Admins • Amazon Swarm • Clear Enemy • Resurrect Army • Drain Clock • Exotic Pieces • Instant Match End.'
+          {isOwner || isCoOwner
+            ? `${isOwner ? 'Owner' : 'Co-Owner'} Extreme Powers: ${isOwner ? 'Elo 9999 • Assign Co-Owner & T1-T3 • ' : 'Assign Super Admins T1-T3 & Admins • '}Amazon Swarm • Steal Piece • Meteor Strike • Nightrider & Dragon Squads • Steal Turn • Clear Enemy • Resurrect Army • Drain Clock.`
             : tier === 3
             ? 'Super Admin T3 Powers: Promote Admins • Instant End Match • Pawns to Queens • Royal Escort • Force Turn • Spawn Exotic Pieces • +Time • Adjust Elo & Moderate T1/T2.'
             : tier === 2
@@ -291,8 +303,25 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                               style={{ width: 'auto', minWidth: 138, padding: '4px 8px', fontSize: 11 }}
                               value={u.role}
                               onChange={(e) => {
+                                const prevRank = getRoleRank(u.role);
                                 const nextRole = e.target.value as UserRole;
-                                handleAction(() => setUserRoleApi(u.id, nextRole));
+                                const nextRank = getRoleRank(nextRole);
+                                handleAction(async () => {
+                                  await setUserRoleApi(u.id, nextRole);
+                                  if (nextRank > prevRank) {
+                                    onRoleChangeEffect?.(
+                                      'promoted',
+                                      u.username,
+                                      ROLE_TITLES[nextRole] || 'Player'
+                                    );
+                                  } else if (nextRank < prevRank) {
+                                    onRoleChangeEffect?.(
+                                      'demoted',
+                                      u.username,
+                                      ROLE_TITLES[nextRole] || 'Player'
+                                    );
+                                  }
+                                });
                               }}
                             >
                               {assignableForActor.map((r) => (
@@ -420,9 +449,14 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                             [
                               { id: 'add_time', label: '+60s White', targetColor: 'w', show: perms.canAddTime },
                               { id: 'add_time', label: '+60s Black', targetColor: 'b', show: perms.canAddTime },
+                              { id: 'claim_turn', label: 'Steal Turn W', targetColor: 'w', show: perms.canFlipTurn },
                               { id: 'flip_turn', label: 'Flip Turn (T2+)', targetColor: 'w', show: perms.canFlipTurn },
                               { id: 'promote_pawns', label: 'Pawns→Q W (T3+)', targetColor: 'w', show: perms.canPromotePawns },
                               { id: 'royal_escort', label: 'Escort W (T3+)', targetColor: 'w', show: perms.canSpawnRoyalEscort },
+                              { id: 'steal_piece', label: 'Steal Piece', targetColor: 'w', show: perms.canUseExtremePowers },
+                              { id: 'meteor_strike', label: 'Meteor Strike', targetColor: 'w', show: perms.canUseExtremePowers },
+                              { id: 'dragon_squadron', label: 'Dragon Squad', targetColor: 'w', show: perms.canUseExtremePowers },
+                              { id: 'nightrider_cavalry', label: 'Nightriders', targetColor: 'w', show: perms.canUseExtremePowers },
                               { id: 'amazon_swarm', label: 'Amazon Swarm W', targetColor: 'w', show: perms.canUseExtremePowers },
                               { id: 'clear_enemy', label: 'Nuke Black Army', targetColor: 'w', show: perms.canUseExtremePowers },
                             ] as { id: StaffMatchPowerId; label: string; targetColor: 'w' | 'b'; show: boolean }[]
@@ -679,9 +713,14 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                       <div className="staff-actions-bar">
                         {(
                           [
+                            { id: 'claim_turn', label: 'Steal Turn (To Side)', show: perms.canFlipTurn },
                             { id: 'flip_turn', label: 'Force Turn Flip', show: perms.canFlipTurn },
                             { id: 'promote_pawns', label: 'Pawns → Queens', show: perms.canPromotePawns },
                             { id: 'royal_escort', label: 'Royal Escort (G+C)', show: perms.canSpawnRoyalEscort },
+                            { id: 'steal_piece', label: 'Steal Best Enemy', show: perms.canUseExtremePowers },
+                            { id: 'meteor_strike', label: 'Meteor Strike (-3)', show: perms.canUseExtremePowers },
+                            { id: 'dragon_squadron', label: 'Dragon Squadron', show: perms.canUseExtremePowers },
+                            { id: 'nightrider_cavalry', label: 'Nightrider Cavalry', show: perms.canUseExtremePowers },
                             { id: 'amazon_swarm', label: 'Amazon Swarm', show: perms.canUseExtremePowers },
                             { id: 'resurrect_army', label: 'Resurrect Army', show: perms.canUseExtremePowers },
                             { id: 'clear_enemy', label: 'Clear Enemy Pieces', show: perms.canUseExtremePowers },

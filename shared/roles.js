@@ -4,7 +4,8 @@ export const ROLE_RANK = {
   super_admin_1: 2,
   super_admin_2: 3,
   super_admin_3: 4,
-  owner: 5,
+  co_owner: 5,
+  owner: 6,
 };
 
 export const ROLE_TITLES = {
@@ -13,6 +14,7 @@ export const ROLE_TITLES = {
   super_admin_1: 'Super Admin T1',
   super_admin_2: 'Super Admin T2',
   super_admin_3: 'Super Admin T3',
+  co_owner: 'Co-Owner',
   owner: 'Owner',
 };
 
@@ -22,6 +24,7 @@ export const ASSIGNABLE_ROLES = [
   'super_admin_1',
   'super_admin_2',
   'super_admin_3',
+  'co_owner',
 ];
 
 export function getRoleRank(role) {
@@ -58,6 +61,9 @@ export function canAssignRole(actorRole, nextRole) {
   if (nextRole === 'owner') return false;
   if (!ASSIGNABLE_ROLES.includes(nextRole)) return false;
   if (actorRole === 'owner') return true;
+  if (actorRole === 'co_owner') {
+    return nextRole !== 'co_owner';
+  }
   if (actorRole === 'super_admin_2' || actorRole === 'super_admin_3') {
     return nextRole === 'player' || nextRole === 'admin';
   }
@@ -68,6 +74,7 @@ export function getRolePermissions(role) {
   const rank = getRoleRank(role);
   return {
     isStaff: rank >= ROLE_RANK.admin,
+    isCoOwner: rank >= ROLE_RANK.co_owner,
     isOwner: rank >= ROLE_RANK.owner,
     superAdminTier: getSuperAdminTier(role),
     canModeratePlayers: rank >= ROLE_RANK.admin,
@@ -80,7 +87,7 @@ export function getRolePermissions(role) {
     canEndMatch: rank >= ROLE_RANK.super_admin_3,
     canPromotePawns: rank >= ROLE_RANK.super_admin_3,
     canSpawnRoyalEscort: rank >= ROLE_RANK.super_admin_3,
-    canManageSuperAdmins: rank >= ROLE_RANK.owner,
-    canUseExtremePowers: rank >= ROLE_RANK.owner,
+    canManageSuperAdmins: rank >= ROLE_RANK.co_owner,
+    canUseExtremePowers: rank >= ROLE_RANK.co_owner,
   };
 }

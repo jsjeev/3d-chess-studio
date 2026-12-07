@@ -1,7 +1,20 @@
-import { Chess } from 'chess.js';
-import { EXOTIC_PIECES, EXOTIC_SYMBOLS } from './fairyPieces.js';
+import { createSafeChess, EXOTIC_PIECES, EXOTIC_SYMBOLS } from './fairyPieces.js';
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+const PIECE_VALUE_PRIORITY = {
+  m: 13,
+  c: 11,
+  a: 10,
+  q: 9,
+  g: 8,
+  h: 7,
+  d: 6,
+  u: 5.5,
+  r: 5,
+  b: 3.5,
+  n: 3,
+  p: 1,
+};
 
 function isSquareEmpty(chess, exoticPieces, sq) {
   return !chess.get(sq) && !exoticPieces[sq];
@@ -9,7 +22,7 @@ function isSquareEmpty(chess, exoticPieces, sq) {
 
 function getTargetColorFromFen(fen, targetColor) {
   if (targetColor === 'w' || targetColor === 'b') return targetColor;
-  return (fen.split(' ')[1] === 'b' ? 'b' : 'w');
+  return fen.split(' ')[1] === 'b' ? 'b' : 'w';
 }
 
 function findKingSquare(chess, color) {
@@ -25,23 +38,64 @@ function findKingSquare(chess, color) {
   return null;
 }
 
+function safePut(chess, piece, sq) {
+  try {
+    return chess.put(piece, sq);
+  } catch {
+    return false;
+  }
+}
+
+function safeRemove(chess, sq) {
+  try {
+    return chess.remove(sq);
+  } catch {
+    return null;
+  }
+}
+
+function collectEnemyNonKingTargets(chess, nextExotic, enemyColor) {
+  const targets = [];
+  const board = chess.board();
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const sq = `${FILES[f]}${8 - r}`;
+      const ex = nextExotic[sq];
+      if (ex && ex.color === enemyColor) {
+        targets.push({ sq, type: ex.type, isExotic: true, score: PIECE_VALUE_PRIORITY[ex.type] || 5 });
+        continue;
+      }
+      const p = board[r][f];
+      if (p && p.color === enemyColor && p.type !== 'k') {
+        targets.push({ sq, type: p.type, isExotic: false, score: PIECE_VALUE_PRIORITY[p.type] || 1 });
+      }
+    }
+  }
+  targets.sort((a, b) => b.score - a.score);
+  return targets;
+}
+
 export function applyExtremeBoardPower(fen, exoticPieces = {}, options = {}) {
   const { power, targetColor, actorLabel = 'Owner' } = options;
-  const chess = new Chess(fen);
+  const chess = createSafeChess(fen);
   const nextExotic = { ...(exoticPieces || {}) };
   const color = getTargetColorFromFen(fen, targetColor);
   const sideLabel = color === 'w' ? 'White' : 'Black';
 
-  if (power === 'flip_turn') {
+  if (power === 'flip_turn' || power === 'claim_turn') {
     const parts = chess.fen().split(' ');
-    const nextTurn = parts[1] === 'w' ? 'b' : 'w';
+    const nextTurn =
+      power === 'claim_turn' ? color : parts[1] === 'w' ? 'b' : 'w';
     parts[1] = nextTurn;
     parts[3] = '-';
-    const nextChess = new Chess(parts.join(' '));
+    const nextChess = createSafeChess(parts.join(' '));
     return {
       fen: nextChess.fen(),
       exoticPieces: nextExotic,
-      notice: `${actorLabel} forced turn to ${nextTurn === 'w' ? 'White' : 'Black'}!`,
+      notice:
+        power === 'claim_turn'
+          ? `${actorLabel} claimed the move (${nextTurn === 'w' ? 'White' : 'Black'}'s turn)!`
+          : `${actorLabel} forced turn to ${nextTurn === 'w' ? 'White' : 'Black'}!`,
     };
   }
 
@@ -53,8 +107,8 @@ export function applyExtremeBoardPower(fen, exoticPieces = {}, options = {}) {
         const p = board[r][f];
         if (p && p.type === 'p' && p.color === color) {
           const sq = `${FILES[f]}${8 - r}`;
-          chess.remove(sq);
-          chess.put({ type: 'q', color }, sq);
+          safeRemove(chess, sq);
+          safePut(chess, { type: 'q', color }, sq);
           count++;
         }
       }
@@ -87,7 +141,9 @@ export function applyExtremeBoardPower(fen, exoticPieces = {}, options = {}) {
         }
       }
     }
-    candidates.push(...(color === 'w' ? ['d2', 'e2', 'c2', 'f2', 'd3', 'e3'] : ['d7', 'e7', 'c7', 'f7', 'd6', 'e6']));
+    candidates.push(
+      ...(color === 'w' ? ['d2', 'e2', 'c2', 'f2', 'd3', 'e3'] : ['d7', 'e7', 'c7', 'f7', 'd6', 'e6'])
+    );
 
     const escortTypes = ['g', 'c'];
     let placed = 0;
@@ -116,14 +172,15 @@ export function applyExtremeBoardPower(fen, exoticPieces = {}, options = {}) {
         const p = board[r][f];
         if (p && p.type === 'p' && p.color === color) {
           const sq = `${FILES[f]}${8 - r}`;
-          chess.remove(sq);
+          safeRemove(chess, sq);
           nextExotic[sq] = { type: 'm', color };
           converted++;
         }
       }
     }
     if (converted === 0) {
-      const fallbackSquares = color === 'w' ? ['d3', 'e3', 'c3', 'f3', 'd4', 'e4'] : ['d6', 'e6', 'c6', 'f6', 'd5', 'e5'];
+      const fallbackSquares =
+        color === 'w' ? ['d3', 'e3', 'c3', 'f3', 'd4', 'e4'] : ['d6', 'e6', 'c6', 'f6', 'd5', 'e5'];
       for (const sq of fallbackSquares) {
         if (converted >= 3) break;
         if (isSquareEmpty(chess, nextExotic, sq)) {
@@ -142,31 +199,117 @@ export function applyExtremeBoardPower(fen, exoticPieces = {}, options = {}) {
     };
   }
 
-  if (power === 'clear_enemy') {
-    const enemy = color === 'w' ? 'b' : 'w';
-    let removed = 0;
-    const board = chess.board();
-    for (let r = 0; r < 8; r++) {
-      for (let f = 0; f < 8; f++) {
-        const p = board[r][f];
-        const sq = `${FILES[f]}${8 - r}`;
-        if (p && p.color === enemy && p.type !== 'k') {
-          chess.remove(sq);
-          removed++;
-        }
-        if (nextExotic[sq] && nextExotic[sq].color === enemy) {
-          delete nextExotic[sq];
-          removed++;
-        }
+  if (power === 'nightrider_cavalry') {
+    const squares =
+      color === 'w'
+        ? ['b3', 'c3', 'f3', 'g3', 'a3', 'h3']
+        : ['b6', 'c6', 'f6', 'g6', 'a6', 'h6'];
+    let spawned = 0;
+    for (const sq of squares) {
+      if (spawned >= 4) break;
+      if (isSquareEmpty(chess, nextExotic, sq)) {
+        nextExotic[sq] = { type: 'h', color };
+        spawned++;
       }
     }
-    if (removed === 0) {
-      return { error: 'Enemy has no non-King pieces left to clear.' };
+    if (spawned === 0) {
+      return { error: `No empty 3rd-rank squares for ${sideLabel} Nightrider Cavalry.` };
     }
     return {
       fen: chess.fen(),
       exoticPieces: nextExotic,
-      notice: `${actorLabel} obliterated ${removed} ${enemy === 'w' ? 'White' : 'Black'} pieces!`,
+      notice: `${actorLabel} deployed Nightrider Cavalry (${spawned} Super-Knights)!`,
+    };
+  }
+
+  if (power === 'dragon_squadron') {
+    const plan =
+      color === 'w'
+        ? [
+            ['d4', 'd'],
+            ['e4', 'a'],
+            ['b4', 'd'],
+            ['g4', 'a'],
+            ['c4', 'd'],
+            ['f4', 'a'],
+          ]
+        : [
+            ['d5', 'd'],
+            ['e5', 'a'],
+            ['b5', 'd'],
+            ['g5', 'a'],
+            ['c5', 'd'],
+            ['f5', 'a'],
+          ];
+    let spawned = 0;
+    for (const [sq, pieceType] of plan) {
+      if (spawned >= 4) break;
+      if (isSquareEmpty(chess, nextExotic, sq)) {
+        nextExotic[sq] = { type: pieceType, color };
+        spawned++;
+      }
+    }
+    if (spawned === 0) {
+      return { error: `No empty central squares for ${sideLabel} Dragon Squadron.` };
+    }
+    return {
+      fen: chess.fen(),
+      exoticPieces: nextExotic,
+      notice: `${actorLabel} summoned Dragon Squadron (${spawned} Dragons & Archbishops)!`,
+    };
+  }
+
+  if (power === 'steal_piece') {
+    const enemy = color === 'w' ? 'b' : 'w';
+    const targets = collectEnemyNonKingTargets(chess, nextExotic, enemy);
+    if (targets.length === 0) {
+      return { error: 'Opponent has no stealable pieces left.' };
+    }
+    const chosen = targets[0];
+    if (chosen.isExotic) {
+      nextExotic[chosen.sq] = { type: chosen.type, color };
+    } else {
+      safeRemove(chess, chosen.sq);
+      safePut(chess, { type: chosen.type, color }, chosen.sq);
+    }
+    return {
+      fen: chess.fen(),
+      exoticPieces: nextExotic,
+      notice: `${actorLabel} stole enemy piece on ${chosen.sq} for ${sideLabel}!`,
+    };
+  }
+
+  if (power === 'meteor_strike') {
+    const enemy = color === 'w' ? 'b' : 'w';
+    const targets = collectEnemyNonKingTargets(chess, nextExotic, enemy).slice(0, 3);
+    if (targets.length === 0) {
+      return { error: 'No enemy pieces left for Meteor Strike.' };
+    }
+    for (const t of targets) {
+      if (t.isExotic) delete nextExotic[t.sq];
+      else safeRemove(chess, t.sq);
+    }
+    return {
+      fen: chess.fen(),
+      exoticPieces: nextExotic,
+      notice: `${actorLabel} called Meteor Strike, blasting ${targets.length} enemy piece(s)!`,
+    };
+  }
+
+  if (power === 'clear_enemy') {
+    const enemy = color === 'w' ? 'b' : 'w';
+    const targets = collectEnemyNonKingTargets(chess, nextExotic, enemy);
+    if (targets.length === 0) {
+      return { error: 'Enemy has no non-King pieces left to clear.' };
+    }
+    for (const t of targets) {
+      if (t.isExotic) delete nextExotic[t.sq];
+      else safeRemove(chess, t.sq);
+    }
+    return {
+      fen: chess.fen(),
+      exoticPieces: nextExotic,
+      notice: `${actorLabel} obliterated ${targets.length} ${enemy === 'w' ? 'White' : 'Black'} pieces!`,
     };
   }
 
@@ -207,7 +350,7 @@ export function applySingleBoardPieceEdit(
   if (!/^[a-h][1-8]$/.test(square)) {
     return { error: 'Invalid square coordinate (use a1–h8).' };
   }
-  const chess = new Chess(fen);
+  const chess = createSafeChess(fen);
   const nextExotic = { ...(exoticPieces || {}) };
   const existingStd = chess.get(square);
   const existingExotic = nextExotic[square] || null;
@@ -220,7 +363,7 @@ export function applySingleBoardPieceEdit(
       return { error: 'Kings cannot be removed.' };
     }
     if (existingExotic) delete nextExotic[square];
-    if (existingStd) chess.remove(square);
+    if (existingStd) safeRemove(chess, square);
     return {
       fen: chess.fen(),
       exoticPieces: nextExotic,
@@ -238,7 +381,7 @@ export function applySingleBoardPieceEdit(
     if (!allowExotic) {
       return { error: 'Exotic hybrid pieces require Super Admin Tier 2+ or Owner.' };
     }
-    if (existingStd) chess.remove(square);
+    if (existingStd) safeRemove(chess, square);
     nextExotic[square] = { type: normalizedType, color: normalizedColor };
     const info = EXOTIC_PIECES[normalizedType];
     return {
@@ -250,7 +393,7 @@ export function applySingleBoardPieceEdit(
 
   if (['q', 'r', 'b', 'n', 'p'].includes(normalizedType)) {
     delete nextExotic[square];
-    chess.put({ type: normalizedType, color: normalizedColor }, square);
+    safePut(chess, { type: normalizedType, color: normalizedColor }, square);
     return {
       fen: chess.fen(),
       exoticPieces: nextExotic,

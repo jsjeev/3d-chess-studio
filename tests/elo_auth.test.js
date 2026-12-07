@@ -72,6 +72,7 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
     env: {
       ...process.env,
       PORT: String(TEST_PORT),
+      AUTH_SECRET: 'test-constant-deploy-secret',
       CHESS_DB_PATH: tmpDb,
       CHESS_ROLES_PATH: tmpRoles,
     },
@@ -365,6 +366,79 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
   await wsOwner.nextMsg();
   await wsPlayer.nextMsg();
 
+  // Co-Owner role + new extreme powers + safe Force Turn / Steal Turn + room_missing check
+  const coRes = await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/role`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ role: 'co_owner' }),
+  });
+  assert.equal(coRes.status, 200);
+  const coJson = await coRes.json();
+  assert.equal(coJson.user.role, 'co_owner');
+  assert.equal(coJson.user.title, 'Co-Owner');
+
+  // Co-Owner uses dragon_squadron, nightrider_cavalry (as Black), steal_piece (steals White's Amazon), meteor_strike, flip_turn, claim_turn
+  for (const p of ['dragon_squadron', 'nightrider_cavalry', 'steal_piece', 'meteor_strike', 'flip_turn', 'claim_turn']) {
+    const pRes = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/power`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+      body: JSON.stringify({ power: p, targetColor: 'b' }),
+    });
+    assert.equal(pRes.status, 200);
+    await wsOwner.nextMsg();
+    await wsPlayer.nextMsg();
+  }
+
+  // Non-existent room returns room_missing instead of crashing or locking
+  wsOwner.ws.send(JSON.stringify({ type: 'make_move', roomCode: 'DEAD99', from: 'e2', to: 'e4' }));
+  const missingRoomMsg = await wsOwner.nextMsg();
+  assert.equal(missingRoomMsg.type, 'room_missing');
+
   wsOwner.ws.close();
   wsPlayer.ws.close();
+
+  // 7. Simulate Render redeploy wiping db.json while AUTH_SECRET stays constant:
+  //    Refresh /api/auth/me first so playerData gets latest role-signed token, then wipe db & roles!
+  const meRefresh = await fetch(`${BASE_URL}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${playerData.token}` },
+  });
+  assert.equal(meRefresh.status, 200);
+  const refreshedJson = await meRefresh.json();
+  assert.equal(refreshedJson.user.role, 'co_owner');
+  assert.ok(refreshedJson.token);
+
+  // Stop server, wipe db.json, restart server with same AUTH_SECRET
+  child.kill();
+  await new Promise((r) => setTimeout(r, 250));
+  fs.rmSync(tmpDb, { force: true });
+
+  const childAfterDeploy = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      ...process.env,
+      PORT: String(TEST_PORT),
+      AUTH_SECRET: 'test-constant-deploy-secret',
+      CHESS_DB_PATH: tmpDb,
+      CHESS_ROLES_PATH: tmpRoles,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => childAfterDeploy.kill());
+  await waitForServer(childAfterDeploy);
+
+  const restoredOwnerMe = await fetch(`${BASE_URL}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${ownerData.token}` },
+  });
+  assert.equal(restoredOwnerMe.status, 200);
+  const restoredOwner = await restoredOwnerMe.json();
+  assert.equal(restoredOwner.user.email, 'js.jeev2k@gmail.com');
+  assert.equal(restoredOwner.user.role, 'owner');
+  assert.equal(restoredOwner.user.elo, 9999);
+
+  const restoredSaMe = await fetch(`${BASE_URL}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${refreshedJson.token}` },
+  });
+  assert.equal(restoredSaMe.status, 200);
+  const restoredSa = await restoredSaMe.json();
+  assert.equal(restoredSa.user.email, 'challenger@example.com');
+  assert.equal(restoredSa.user.role, 'co_owner');
 });

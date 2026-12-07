@@ -168,6 +168,34 @@ test('3D Chess Server HTTP + WebSocket multiplayer flow', async (t) => {
   assert.equal(qStart2.type, 'game_start');
   assert.notEqual(qStart1.yourColor, qStart2.yourColor);
 
+  // Verify moves work inside paired Quick Match room
+  const whiteQuick = qStart1.yourColor === 'w' ? q1 : q2;
+  whiteQuick.ws.send(
+    JSON.stringify({ type: 'make_move', roomCode: qStart1.roomCode, from: 'e2', to: 'e4' })
+  );
+  const qm1 = await q1.nextMsg();
+  const qm2 = await q2.nextMsg();
+  assert.equal(qm1.type, 'move_made');
+  assert.equal(qm2.type, 'move_made');
+
   q1.ws.close();
   q2.ws.close();
+
+  // 4. Variant room (Exotic Hybrid Clash) creates starting exotic pieces
+  const v1 = await connectWs();
+  const v2 = await connectWs();
+  v1.ws.send(
+    JSON.stringify({
+      type: 'create_room',
+      playerName: 'VarWhite',
+      colorPref: 'w',
+      variant: 'exotic_clash',
+    })
+  );
+  const vCreated = await v1.nextMsg();
+  assert.equal(vCreated.type, 'room_created');
+  assert.equal(vCreated.variant, 'exotic_clash');
+  assert.ok(vCreated.exoticPieces?.d1, 'Exotic Clash has hybrid pieces on starting squares');
+  v1.ws.close();
+  v2.ws.close();
 });

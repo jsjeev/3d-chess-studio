@@ -2,10 +2,15 @@ import { Color } from 'chess.js';
 import { AnyPieceSymbol, ExoticPieceMap } from './fairyPieces';
 
 export type ExtremeBoardPowerId =
+  | 'claim_turn'
   | 'flip_turn'
   | 'promote_pawns'
   | 'royal_escort'
   | 'amazon_swarm'
+  | 'nightrider_cavalry'
+  | 'dragon_squadron'
+  | 'steal_piece'
+  | 'meteor_strike'
   | 'clear_enemy'
   | 'resurrect_army';
 

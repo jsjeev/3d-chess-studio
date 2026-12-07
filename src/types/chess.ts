@@ -1,4 +1,14 @@
-export type GameMode = 'bot' | 'offline' | 'online' | 'analysis';
+export type GameMode = 'bot' | 'offline' | 'online' | 'analysis' | 'lessons' | 'puzzles';
+
+export type BoardVariantId = 'standard' | 'exotic_clash' | 'amazon_boss' | 'king_of_the_hill';
+
+export type AnnotationColor = 'red' | 'green' | 'blue' | 'yellow';
+
+export interface BoardAnnotationArrow {
+  from: string;
+  to: string;
+  color: AnnotationColor;
+}
 
 export type PlayerColor = 'w' | 'b';
 

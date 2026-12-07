@@ -8,9 +8,15 @@ import { Chess } from 'chess.js';
 import { loadEnvFile } from './env.js';
 import { db } from './db.js';
 import { calculateEloUpdate } from './elo.js';
-import { getAuthenticatedUser, registerAuthRoutes, verifySessionToken } from './auth.js';
+import {
+  getAuthenticatedUser,
+  registerAuthRoutes,
+  resolveUserFromPayload,
+  verifySessionToken,
+} from './auth.js';
 import {
   applyHybridMove,
+  createSafeChess,
 } from '../shared/fairyPieces.js';
 import {
   canModerateTarget,
@@ -21,6 +27,7 @@ import {
   applyExtremeBoardPower,
   applySingleBoardPieceEdit,
 } from '../shared/extremePowers.js';
+import { getVariantConfig, HILL_SQUARES } from '../shared/variants.js';
 
 loadEnvFile();
 
@@ -75,7 +82,7 @@ function resolveSocketIdentity(ws, msg) {
   if (token) {
     const payload = verifySessionToken(token);
     if (payload) {
-      const user = db.findUserById(payload.sub);
+      const user = resolveUserFromPayload(payload);
       if (user) {
         return {
           userId: user.id,
@@ -143,6 +150,7 @@ function broadcastRoomState(room, eventType, extra = {}) {
     type: eventType,
     roomCode: room.code,
     rated: room.rated,
+    variant: room.variant || 'standard',
     fen: room.chess.fen(),
     exoticPieces: room.exoticPieces || {},
     pgn: room.chess.pgn(),
@@ -170,6 +178,10 @@ function broadcastRoomState(room, eventType, extra = {}) {
 }
 
 function clearRoomTimers(room) {
+  if (room.emptyCleanupTimer) {
+    clearTimeout(room.emptyCleanupTimer);
+    room.emptyCleanupTimer = null;
+  }
   if (room.disconnectTimers) {
     for (const color of ['w', 'b']) {
       if (room.disconnectTimers[color]) {
@@ -225,8 +237,9 @@ function finalizeGame(room, result, reason, isAbort = false) {
 
 function startRoomGame(room) {
   clearRoomTimers(room);
-  room.chess = new Chess();
-  room.exoticPieces = {};
+  const v = getVariantConfig(room.variant);
+  room.chess = createSafeChess(v.fen);
+  room.exoticPieces = { ...(v.exoticPieces || {}) };
   room.totalPlies = 0;
   room.forceRatedOnEnd = false;
   room.status = 'playing';
@@ -310,9 +323,24 @@ function cleanupClientRooms(ws) {
         (room.players.w?.ws && room.players.w.ws.readyState === 1) ||
         (room.players.b?.ws && room.players.b.ws.readyState === 1);
       if (!anyConnected) {
-        clearRoomTimers(room);
-        rooms.delete(code);
+        if (!room.emptyCleanupTimer) {
+          room.emptyCleanupTimer = setTimeout(() => {
+            const cur = rooms.get(code);
+            if (!cur) return;
+            const alive =
+              (cur.players.w?.ws && cur.players.w.ws.readyState === 1) ||
+              (cur.players.b?.ws && cur.players.b.ws.readyState === 1);
+            if (!alive) {
+              clearRoomTimers(cur);
+              rooms.delete(code);
+            }
+          }, 60_000);
+        }
       } else {
+        if (room.emptyCleanupTimer) {
+          clearTimeout(room.emptyCleanupTimer);
+          room.emptyCleanupTimer = null;
+        }
         broadcastRoomState(room, 'opponent_status');
       }
     }
@@ -400,11 +428,16 @@ function addPlayerToRoom(room, identifier, preferredSeat) {
 
 const POWER_MIN_RANK_CHECK = {
   add_time: (p) => p.canAddTime,
+  claim_turn: (p) => p.canFlipTurn,
   flip_turn: (p) => p.canFlipTurn,
   promote_pawns: (p) => p.canPromotePawns,
   royal_escort: (p) => p.canSpawnRoyalEscort,
   drain_clock: (p) => p.canUseExtremePowers,
   amazon_swarm: (p) => p.canUseExtremePowers,
+  nightrider_cavalry: (p) => p.canUseExtremePowers,
+  dragon_squadron: (p) => p.canUseExtremePowers,
+  steal_piece: (p) => p.canUseExtremePowers,
+  meteor_strike: (p) => p.canUseExtremePowers,
   clear_enemy: (p) => p.canUseExtremePowers,
   resurrect_army: (p) => p.canUseExtremePowers,
 };
@@ -430,9 +463,14 @@ function executeRoomBoardEdit(room, actor, { action, square, pieceType, color })
     const status = result.error.includes('Tier 2+') ? 403 : 400;
     return { status, error: result.error };
   }
-  room.chess = new Chess(result.fen);
+  room.chess = createSafeChess(result.fen);
   room.exoticPieces = result.exoticPieces;
-  broadcastRoomState(room, 'board_edited', { editNotice: result.notice });
+  broadcastRoomState(room, 'board_edited', {
+    editNotice: result.notice,
+    actorName: actor.username || actor.name || actorLabel,
+    actorTitle: actor.title || actorLabel,
+    actorRole: actor.role || 'owner',
+  });
   return { ok: true, fen: room.chess.fen(), exoticPieces: room.exoticPieces, notice: result.notice };
 }
 
@@ -449,6 +487,11 @@ function executeRoomExtremePower(room, actor, { power, targetColor, seconds }) {
     return { status: 400, error: 'Match powers can only be triggered during a live match.' };
   }
   const actorLabel = actor.title || 'Staff';
+  const actorMeta = {
+    actorName: actor.username || actor.name || actorLabel,
+    actorTitle: actor.title || actorLabel,
+    actorRole: actor.role || 'owner',
+  };
   const side = targetColor === 'b' ? 'b' : 'w';
 
   if (power === 'add_time') {
@@ -461,7 +504,7 @@ function executeRoomExtremePower(room, actor, { power, targetColor, seconds }) {
     room.clocks[side] = Math.min(3600, (room.clocks[side] || 0) + addSec);
     room.lastTickAt = Date.now();
     const editNotice = `${actorLabel} added +${addSec}s to ${side === 'w' ? 'White' : 'Black'}'s clock!`;
-    broadcastRoomState(room, 'board_edited', { editNotice });
+    broadcastRoomState(room, 'board_edited', { editNotice, ...actorMeta });
     return { ok: true, notice: editNotice };
   }
 
@@ -474,7 +517,7 @@ function executeRoomExtremePower(room, actor, { power, targetColor, seconds }) {
     room.clocks[victim] = 3;
     room.lastTickAt = Date.now();
     const editNotice = `${actorLabel} drained ${victim === 'w' ? 'White' : 'Black'}'s clock to 0:03!`;
-    broadcastRoomState(room, 'board_edited', { editNotice });
+    broadcastRoomState(room, 'board_edited', { editNotice, ...actorMeta });
     return { ok: true, notice: editNotice };
   }
 
@@ -486,9 +529,9 @@ function executeRoomExtremePower(room, actor, { power, targetColor, seconds }) {
   if (boardRes.error) {
     return { status: 400, error: boardRes.error };
   }
-  room.chess = new Chess(boardRes.fen);
+  room.chess = createSafeChess(boardRes.fen);
   room.exoticPieces = boardRes.exoticPieces;
-  broadcastRoomState(room, 'board_edited', { editNotice: boardRes.notice });
+  broadcastRoomState(room, 'board_edited', { editNotice: boardRes.notice, ...actorMeta });
   return { ok: true, fen: room.chess.fen(), exoticPieces: room.exoticPieces, notice: boardRes.notice };
 }
 
@@ -618,6 +661,7 @@ wss.on('connection', (ws, req) => {
       sendJson(ws, { type: 'error', message: 'Invalid JSON payload' });
       return;
     }
+    try {
 
     const type = msg.type;
 
@@ -667,12 +711,14 @@ wss.on('connection', (ws, req) => {
         incrementSeconds: Number(msg.timeControl?.incrementSeconds ?? 0),
       };
 
+      const variantCfg = getVariantConfig(msg.variant);
       const playerObj = { ...identity, ws };
       const room = {
         code,
         rated: wantRated,
-        chess: new Chess(),
-        exoticPieces: {},
+        variant: variantCfg.id,
+        chess: createSafeChess(variantCfg.fen),
+        exoticPieces: { ...(variantCfg.exoticPieces || {}) },
         status: 'waiting',
         timeControl,
         clocks: { w: timeControl.initialSeconds, b: timeControl.initialSeconds },
@@ -736,6 +782,10 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
+      if (room.emptyCleanupTimer) {
+        clearTimeout(room.emptyCleanupTimer);
+        room.emptyCleanupTimer = null;
+      }
       if (room.disconnectTimers[assignedColor]) {
         clearTimeout(room.disconnectTimers[assignedColor]);
         room.disconnectTimers[assignedColor] = null;
@@ -774,12 +824,14 @@ wss.on('connection', (ws, req) => {
         incrementSeconds: Number(msg.timeControl?.incrementSeconds ?? 0),
       };
 
+      const variantCfg = getVariantConfig(msg.variant);
       const opponentIdx = quickMatchQueue.findIndex(
         (entry) =>
           entry.ws.readyState === 1 &&
           entry.ws !== ws &&
           entry.rated === wantRated &&
-          (!identity.userId || entry.identity.userId !== identity.userId)
+          (entry.variant || 'standard') === variantCfg.id &&
+          (!wantRated || !identity.userId || entry.identity.userId !== identity.userId)
       );
 
       if (opponentIdx !== -1) {
@@ -789,8 +841,9 @@ wss.on('connection', (ws, req) => {
         const room = {
           code,
           rated: wantRated,
-          chess: new Chess(),
-          exoticPieces: {},
+          variant: variantCfg.id,
+          chess: createSafeChess(variantCfg.fen),
+          exoticPieces: { ...(variantCfg.exoticPieces || {}) },
           status: 'playing',
           timeControl: opponent.timeControl,
           clocks: {
@@ -813,7 +866,7 @@ wss.on('connection', (ws, req) => {
         rooms.set(code, room);
         startRoomGame(room);
       } else {
-        quickMatchQueue.push({ ws, identity, rated: wantRated, timeControl });
+        quickMatchQueue.push({ ws, identity, rated: wantRated, variant: variantCfg.id, timeControl });
         sendJson(ws, { type: 'searching' });
       }
       return;
@@ -833,7 +886,11 @@ wss.on('connection', (ws, req) => {
     const code = String(msg.roomCode || '').trim().toUpperCase();
     const room = rooms.get(code);
     if (!room) {
-      sendJson(ws, { type: 'error', message: 'Room not found.' });
+      sendJson(ws, {
+        type: 'room_missing',
+        roomCode: code,
+        message: 'Room expired or server restarted. Returned cleanly to lobby.',
+      });
       return;
     }
 
@@ -844,7 +901,12 @@ wss.on('connection', (ws, req) => {
     if (type === 'owner_edit_board') {
       const res = executeRoomBoardEdit(
         room,
-        { id: callerIdentity.userId, role: callerIdentity.role, title: callerIdentity.title },
+        {
+          id: callerIdentity.userId,
+          name: callerIdentity.name,
+          role: callerIdentity.role,
+          title: callerIdentity.title,
+        },
         msg
       );
       if (res.error) sendJson(ws, { type: 'error', message: res.error });
@@ -858,7 +920,12 @@ wss.on('connection', (ws, req) => {
           : senderColor || room.chess.turn();
       const res = executeRoomExtremePower(
         room,
-        { id: callerIdentity.userId, role: callerIdentity.role, title: callerIdentity.title },
+        {
+          id: callerIdentity.userId,
+          name: callerIdentity.name,
+          role: callerIdentity.role,
+          title: callerIdentity.title,
+        },
         { power: msg.power, targetColor, seconds: msg.seconds }
       );
       if (res.error) sendJson(ws, { type: 'error', message: res.error });
@@ -933,7 +1000,7 @@ wss.on('connection', (ws, req) => {
         return;
       }
 
-      room.chess = new Chess(applied.fen);
+      room.chess = createSafeChess(applied.fen);
       room.exoticPieces = applied.exoticPieces;
       const moveResult = applied.move;
 
@@ -949,9 +1016,17 @@ wss.on('connection', (ws, req) => {
       room.lastTickAt = Date.now();
       room.drawOfferedBy = null;
 
-      if (applied.gameOver) {
+      const hillWin =
+        room.variant === 'king_of_the_hill' &&
+        moveResult.piece === 'k' &&
+        HILL_SQUARES.has(msg.to)
+          ? { result: senderColor === 'w' ? '1-0' : '0-1', reason: 'King of the Hill (Center Reached!)' }
+          : null;
+      const effectiveGameOver = applied.gameOver || hillWin;
+
+      if (effectiveGameOver) {
         broadcastRoomState(room, 'move_made', { lastMove: moveResult });
-        finalizeGame(room, applied.gameOver.result, applied.gameOver.reason);
+        finalizeGame(room, effectiveGameOver.result, effectiveGameOver.reason);
       } else {
         broadcastRoomState(room, 'move_made', { lastMove: moveResult });
       }
@@ -1028,12 +1103,17 @@ wss.on('connection', (ws, req) => {
         type: 'chat_message',
         senderColor,
         senderName: sender?.name || senderColor.toUpperCase(),
+        senderRole: sender?.role || null,
         senderTitle: sender?.title || null,
         text,
         ts: now,
       };
       if (room.players.w?.ws) sendJson(room.players.w.ws, payload);
       if (room.players.b?.ws) sendJson(room.players.b.ws, payload);
+    }
+    } catch (err) {
+      console.error('WS message handler error:', err);
+      sendJson(ws, { type: 'error', message: 'Action failed safely — room preserved.' });
     }
   });
 

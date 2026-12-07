@@ -11,13 +11,19 @@ export const RoleBadge: React.FC<RoleBadgeProps> = ({ role, title }) => {
   if (!title && !isStaffRole(role)) return null;
 
   const isOwner = role === 'owner' || title?.toLowerCase() === 'owner';
+  const isCoOwner = role === 'co_owner' || title?.toLowerCase() === 'co-owner';
   const tier = getSuperAdminTier(role);
-  const label = title || (isOwner ? 'Owner' : tier ? `Super Admin T${tier}` : 'Admin');
+  const label =
+    title ||
+    (isOwner ? 'Owner' : isCoOwner ? 'Co-Owner' : tier ? `Super Admin T${tier}` : 'Admin');
 
   let variantClass = 'is-admin';
   let Icon = Shield;
   if (isOwner) {
     variantClass = 'is-owner';
+    Icon = Crown;
+  } else if (isCoOwner) {
+    variantClass = 'is-co-owner';
     Icon = Crown;
   } else if (tier === 3) {
     variantClass = 'is-super-3';

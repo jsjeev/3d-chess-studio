@@ -6,6 +6,7 @@ export interface ServerRoomPayload {
   type: string;
   roomCode?: string;
   rated?: boolean;
+  variant?: string;
   fen?: string;
   exoticPieces?: ExoticPieceMap;
   pgn?: string;
@@ -26,11 +27,15 @@ export interface ServerRoomPayload {
   message?: string;
   senderColor?: 'w' | 'b';
   senderName?: string;
+  senderRole?: string | null;
   senderTitle?: string | null;
   text?: string;
   ts?: number;
   by?: 'w' | 'b';
   editNotice?: string;
+  actorName?: string;
+  actorTitle?: string | null;
+  actorRole?: string | null;
 }
 
 type MessageListener = (msg: ServerRoomPayload) => void;

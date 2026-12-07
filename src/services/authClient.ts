@@ -31,7 +31,11 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(url, { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data.error || `Request failed (${res.status})`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
   return data as T;
 }
@@ -68,14 +72,32 @@ export async function loginAccount(
 export async function fetchCurrentUser(): Promise<{
   user: UserProfile;
   matches: RatedMatchRecord[];
+  token?: string;
 } | null> {
   if (!getStoredToken()) return null;
-  try {
-    return await apiFetch<{ user: UserProfile; matches: RatedMatchRecord[] }>('/api/auth/me');
-  } catch {
-    setStoredToken(null);
-    return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await apiFetch<{
+        user: UserProfile;
+        matches: RatedMatchRecord[];
+        token?: string;
+      }>('/api/auth/me');
+      if (res.token) {
+        setStoredToken(res.token);
+      }
+      return res;
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        setStoredToken(null);
+        return null;
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
   }
+  return null;
 }
 
 export async function acceptFairPlayPolicy(): Promise<UserProfile> {

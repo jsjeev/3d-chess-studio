@@ -44,10 +44,29 @@ export function verifyPassword(password, stored) {
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
-export function createSessionToken(userId) {
+export function createSessionToken(userOrId) {
+  const userObj = userOrId && typeof userOrId === 'object' ? userOrId : db.findUserById(userOrId);
+  const userId = typeof userOrId === 'string' ? userOrId : userObj?.id;
   const payload = {
     sub: userId,
-    exp: Date.now() + 1000 * 60 * 60 * 24 * 14, // 14 days
+    exp: Date.now() + 1000 * 60 * 60 * 24 * 90, // 90 days
+    ...(userObj
+      ? {
+          profile: {
+            email: userObj.email,
+            username: userObj.username,
+            provider: userObj.provider || 'local',
+            role: userObj.role || 'player',
+            elo: userObj.elo,
+            peakElo: userObj.peakElo,
+            wins: userObj.wins,
+            losses: userObj.losses,
+            draws: userObj.draws,
+            ratedGames: userObj.ratedGames,
+            fairPlayAccepted: Boolean(userObj.fairPlayAccepted),
+          },
+        }
+      : {}),
   };
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', getAuthSecret()).update(data).digest('base64url');
@@ -78,11 +97,21 @@ export function extractBearerToken(req) {
   return null;
 }
 
+export function resolveUserFromPayload(payload) {
+  if (!payload || !payload.sub) return null;
+  const found = db.findUserById(payload.sub);
+  if (found) return found;
+  if (payload.profile?.email) {
+    return db.restoreUserFromSession(payload.sub, payload.profile);
+  }
+  return null;
+}
+
 export function getAuthenticatedUser(req) {
   const token = extractBearerToken(req);
   const payload = verifySessionToken(token);
   if (!payload) return null;
-  return db.findUserById(payload.sub);
+  return resolveUserFromPayload(payload);
 }
 
 const oauthStates = new Map();
@@ -151,7 +180,7 @@ export function registerAuthRoutes(app) {
       provider: 'local',
     });
 
-    const token = createSessionToken(user.id);
+    const token = createSessionToken(user);
     return res.status(201).json({ token, user: db.sanitizeUser(user) });
   });
 
@@ -179,7 +208,7 @@ export function registerAuthRoutes(app) {
     db.syncUserRole(user);
     db.save();
 
-    const token = createSessionToken(user.id);
+    const token = createSessionToken(user);
     return res.json({ token, user: db.sanitizeUser(user) });
   });
 
@@ -192,7 +221,8 @@ export function registerAuthRoutes(app) {
       return res.status(403).json({ error: 'This account has been banned.' });
     }
     const matches = db.getMatchesForUser(user.id, 15);
-    return res.json({ user: db.sanitizeUser(user), matches });
+    const token = createSessionToken(user);
+    return res.json({ user: db.sanitizeUser(user), matches, token });
   });
 
   app.post('/api/auth/accept-fair-play', (req, res) => {
@@ -265,7 +295,7 @@ export function registerAuthRoutes(app) {
         providerId: profile.sub,
       });
 
-      const sessionToken = createSessionToken(user.id);
+      const sessionToken = createSessionToken(user);
       return res.redirect(`/?auth_token=${encodeURIComponent(sessionToken)}`);
     } catch (err) {
       return res.redirect('/?auth_error=' + encodeURIComponent(String(err.message || err)));
@@ -342,7 +372,7 @@ export function registerAuthRoutes(app) {
         providerId: profile.id,
       });
 
-      const sessionToken = createSessionToken(user.id);
+      const sessionToken = createSessionToken(user);
       return res.redirect(`/?auth_token=${encodeURIComponent(sessionToken)}`);
     } catch (err) {
       return res.redirect('/?auth_error=' + encodeURIComponent(String(err.message || err)));

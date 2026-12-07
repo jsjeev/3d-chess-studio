@@ -33,6 +33,7 @@ export function loadRoleLists() {
   const rolesPath = getRolesConfigPath();
   let fileConfig = {
     ownerEmails: [],
+    coOwnerEmails: [],
     superAdmin3Emails: [],
     superAdmin2Emails: [],
     superAdmin1Emails: [],
@@ -43,6 +44,7 @@ export function loadRoleLists() {
       const parsed = JSON.parse(fs.readFileSync(rolesPath, 'utf8'));
       fileConfig = {
         ownerEmails: Array.isArray(parsed.ownerEmails) ? parsed.ownerEmails : [],
+        coOwnerEmails: Array.isArray(parsed.coOwnerEmails) ? parsed.coOwnerEmails : [],
         superAdmin3Emails: Array.isArray(parsed.superAdmin3Emails) ? parsed.superAdmin3Emails : [],
         superAdmin2Emails: Array.isArray(parsed.superAdmin2Emails) ? parsed.superAdmin2Emails : [],
         superAdmin1Emails: Array.isArray(parsed.superAdmin1Emails) ? parsed.superAdmin1Emails : [],
@@ -55,6 +57,7 @@ export function loadRoleLists() {
 
   return {
     ownerEmails: new Set([...fileConfig.ownerEmails.map(normalizeEmail), ...parseEnvEmailList(process.env.OWNER_EMAILS)]),
+    coOwnerEmails: new Set([...fileConfig.coOwnerEmails.map(normalizeEmail), ...parseEnvEmailList(process.env.CO_OWNER_EMAILS)]),
     superAdmin3Emails: new Set([...fileConfig.superAdmin3Emails.map(normalizeEmail), ...parseEnvEmailList(process.env.SUPER_ADMIN_3_EMAILS)]),
     superAdmin2Emails: new Set([...fileConfig.superAdmin2Emails.map(normalizeEmail), ...parseEnvEmailList(process.env.SUPER_ADMIN_2_EMAILS)]),
     superAdmin1Emails: new Set([...fileConfig.superAdmin1Emails.map(normalizeEmail), ...parseEnvEmailList(process.env.SUPER_ADMIN_1_EMAILS)]),
@@ -68,6 +71,7 @@ export function resolveRoleForEmail(email) {
   const lists = loadRoleLists();
   const checks = [
     ['owner', lists.ownerEmails],
+    ['co_owner', lists.coOwnerEmails],
     ['super_admin_3', lists.superAdmin3Emails],
     ['super_admin_2', lists.superAdmin2Emails],
     ['super_admin_1', lists.superAdmin1Emails],
@@ -247,6 +251,83 @@ class JsonDatabase {
     return user;
   }
 
+  restoreUserFromSession(userId, profile) {
+    this.ensureLoaded();
+    const normEmail = normalizeEmail(profile?.email);
+    if (!normEmail) return null;
+
+    const existing = this.findUserByEmail(normEmail);
+    if (existing) {
+      if (isStaffRole(profile?.role) && getRoleRank(profile.role) > getRoleRank(existing.role)) {
+        existing.role = profile.role;
+        existing.title = getRoleTitle(profile.role);
+        existing.fairPlayAccepted = true;
+        this.save();
+      }
+      return this.syncUserRole(existing);
+    }
+
+    const resolvedFromEnv = resolveRoleForEmail(normEmail);
+    const validSessionRole = [
+      'player',
+      'admin',
+      'super_admin_1',
+      'super_admin_2',
+      'super_admin_3',
+      'co_owner',
+    ].includes(profile?.role)
+      ? profile.role
+      : 'player';
+    const role =
+      getRoleRank(resolvedFromEnv.role) >= getRoleRank(validSessionRole)
+        ? resolvedFromEnv.role
+        : validSessionRole;
+    const title = getRoleTitle(role);
+    const isOwner = role === 'owner';
+    const elo = isOwner
+      ? OWNER_MAX_ELO
+      : Math.max(100, Math.min(9999, Math.round(Number(profile?.elo) || DEFAULT_ELO)));
+    const peakElo = isOwner ? OWNER_MAX_ELO : Math.max(elo, Math.round(Number(profile?.peakElo) || elo));
+    const now = new Date().toISOString();
+
+    let cleanName = String(profile?.username || normEmail.split('@')[0] || 'Player')
+      .replace(/[^a-zA-Z0-9_ -]/g, '')
+      .trim()
+      .slice(0, 20);
+    if (!cleanName) cleanName = 'Player';
+    let finalName = cleanName;
+    let suffix = 1;
+    while (this.findUserByUsername(finalName)) {
+      finalName = `${cleanName.slice(0, 16)}${suffix++}`;
+    }
+
+    const restored = {
+      id: userId || `usr_${crypto.randomUUID()}`,
+      email: normEmail,
+      username: finalName,
+      passwordHash: null,
+      provider: profile?.provider || 'local',
+      providerId: null,
+      role,
+      title,
+      elo,
+      peakElo,
+      wins: Number(profile?.wins) || 0,
+      losses: Number(profile?.losses) || 0,
+      draws: Number(profile?.draws) || 0,
+      ratedGames: Number(profile?.ratedGames) || 0,
+      fairPlayAccepted: isStaffRole(role) ? true : Boolean(profile?.fairPlayAccepted),
+      banned: false,
+      muted: false,
+      createdAt: now,
+      lastLoginAt: now,
+    };
+
+    this.data.users.push(restored);
+    this.save();
+    return this.syncUserRole(restored);
+  }
+
   upsertOAuthUser({ email, name, provider, providerId }) {
     this.ensureLoaded();
     let user = this.findUserByEmail(email);
@@ -390,13 +471,21 @@ class JsonDatabase {
     if (!target) return { error: 'User not found.' };
     if (target.role === 'owner') return { error: 'Cannot change an Owner role.' };
 
-    const validRoles = ['player', 'admin', 'super_admin_1', 'super_admin_2', 'super_admin_3'];
+    const validRoles = [
+      'player',
+      'admin',
+      'super_admin_1',
+      'super_admin_2',
+      'super_admin_3',
+      'co_owner',
+    ];
     if (!validRoles.includes(nextRole)) return { error: 'Invalid role.' };
 
     const norm = normalizeEmail(target.email);
     const rolesPath = getRolesConfigPath();
     let fileConfig = {
       ownerEmails: [],
+      coOwnerEmails: [],
       superAdmin3Emails: [],
       superAdmin2Emails: [],
       superAdmin1Emails: [],
@@ -416,6 +505,7 @@ class JsonDatabase {
       super_admin_1: toSet(fileConfig.superAdmin1Emails),
       super_admin_2: toSet(fileConfig.superAdmin2Emails),
       super_admin_3: toSet(fileConfig.superAdmin3Emails),
+      co_owner: toSet(fileConfig.coOwnerEmails),
     };
     for (const set of Object.values(roleSets)) {
       set.delete(norm);
@@ -435,6 +525,7 @@ class JsonDatabase {
       JSON.stringify(
         {
           ownerEmails: Array.isArray(fileConfig.ownerEmails) ? fileConfig.ownerEmails : [],
+          coOwnerEmails: Array.from(roleSets.co_owner),
           superAdmin3Emails: Array.from(roleSets.super_admin_3),
           superAdmin2Emails: Array.from(roleSets.super_admin_2),
           superAdmin1Emails: Array.from(roleSets.super_admin_1),

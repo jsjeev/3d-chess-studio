@@ -1,10 +1,11 @@
 import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Chess, Color, Square } from 'chess.js';
-import { AnyPieceSymbol, ExoticPieceMap, isExoticType } from '../../shared/fairyPieces';
+import { Color, Square } from 'chess.js';
+import { AnyPieceSymbol, createSafeChess, ExoticPieceMap, isExoticType } from '../../shared/fairyPieces';
 import { getPieceGeometry } from '../three/pieceGeometries';
-import { BoardTheme, PlayerColor } from '../types/chess';
+import { BoardTheme, PlayerColor, AnnotationColor, BoardAnnotationArrow } from '../types/chess';
+import { ANNOTATION_HEX, getAnnotationColorFromEvent } from './ChessBoard2D';
 
 export type CameraPreset = 'white' | 'black' | 'top' | 'angled';
 
@@ -20,8 +21,13 @@ interface ChessBoard3DProps {
   lastMove: { from: string; to: string } | null;
   checkSquare: Square | null;
   bestMoveArrow: { from: string; to: string } | null;
+  highlightedSquares?: Record<string, AnnotationColor>;
+  drawnArrows?: BoardAnnotationArrow[];
   interactive: boolean;
   onSquareClick: (square: Square) => void;
+  onToggleHighlight?: (square: string, color: AnnotationColor) => void;
+  onToggleArrow?: (from: string, to: string, color: AnnotationColor) => void;
+  onClearAnnotations?: () => void;
 }
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
@@ -73,16 +79,33 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
   lastMove,
   checkSquare,
   bestMoveArrow,
+  highlightedSquares = {},
+  drawnArrows = [],
   interactive,
   onSquareClick,
+  onToggleHighlight,
+  onToggleArrow,
+  onClearAnnotations,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onSquareClickRef = useRef(onSquareClick);
+  const onToggleHighlightRef = useRef(onToggleHighlight);
+  const onToggleArrowRef = useRef(onToggleArrow);
+  const onClearAnnotationsRef = useRef(onClearAnnotations);
   const interactiveRef = useRef(interactive);
 
   useEffect(() => {
     onSquareClickRef.current = onSquareClick;
   }, [onSquareClick]);
+  useEffect(() => {
+    onToggleHighlightRef.current = onToggleHighlight;
+  }, [onToggleHighlight]);
+  useEffect(() => {
+    onToggleArrowRef.current = onToggleArrow;
+  }, [onToggleArrow]);
+  useEffect(() => {
+    onClearAnnotationsRef.current = onClearAnnotations;
+  }, [onClearAnnotations]);
 
   useEffect(() => {
     interactiveRef.current = interactive;
@@ -136,6 +159,12 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
+    controls.enablePan = false;
+    controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.DOLLY,
+      RIGHT: null as unknown as THREE.MOUSE,
+    };
     controls.minDistance = 5.2;
     controls.maxDistance = 18.5;
     controls.minPolarAngle = 0.12;
@@ -321,55 +350,75 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
       prevFen: '',
     };
 
-    // Raycasting with click-vs-drag check
+    // Raycasting with click-vs-drag check + right-click Chess.com arrow & square highlights
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let downX = 0;
     let downY = 0;
+    let rightDownSquare: Square | null = null;
+
+    const raycastSquare = (clientX: number, clientY: number): Square | null => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const state = sceneRef.current;
+      if (!state) return null;
+
+      const pieceHits = raycaster.intersectObjects(state.piecesGroup.children, false);
+      if (pieceHits.length > 0) {
+        const sq = pieceHits[0].object.userData.square as Square | undefined;
+        if (sq) return sq;
+      }
+      const squareHits = raycaster.intersectObjects(Array.from(state.squareMeshes.values()), false);
+      if (squareHits.length > 0) {
+        return (squareHits[0].object.userData.square as Square | undefined) || null;
+      }
+      return null;
+    };
+
+    const handleContextMenu = (e: MouseEvent) => e.preventDefault();
 
     const handlePointerDown = (e: PointerEvent) => {
       downX = e.clientX;
       downY = e.clientY;
+      if (e.button === 2) {
+        rightDownSquare = raycastSquare(e.clientX, e.clientY);
+        return;
+      }
       if (sceneRef.current) {
         sceneRef.current.targetCameraPos = null;
       }
     };
 
     const handlePointerUp = (e: PointerEvent) => {
-      if (!interactiveRef.current) return;
+      if (e.button === 2) {
+        const fromSq = rightDownSquare;
+        rightDownSquare = null;
+        if (!fromSq) return;
+        const toSq = raycastSquare(e.clientX, e.clientY) || fromSq;
+        const color = getAnnotationColorFromEvent(e);
+        if (fromSq === toSq) {
+          onToggleHighlightRef.current?.(fromSq, color);
+        } else {
+          onToggleArrowRef.current?.(fromSq, toSq, color);
+        }
+        return;
+      }
+
       const dist = Math.hypot(e.clientX - downX, e.clientY - downY);
       const maxTapDist = e.pointerType === 'touch' ? 14 : 6;
       if (dist > maxTapDist) return; // User dragged to orbit camera
 
-      const rect = renderer.domElement.getBoundingClientRect();
-      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-
-      raycaster.setFromCamera(pointer, camera);
-
-      const state = sceneRef.current;
-      if (!state) return;
-
-      // Check pieces first, then squares
-      const pieceHits = raycaster.intersectObjects(state.piecesGroup.children, false);
-      if (pieceHits.length > 0) {
-        const sq = pieceHits[0].object.userData.square as Square | undefined;
-        if (sq) {
-          onSquareClickRef.current(sq);
-          return;
-        }
-      }
-
-      const squareList = Array.from(state.squareMeshes.values());
-      const squareHits = raycaster.intersectObjects(squareList, false);
-      if (squareHits.length > 0) {
-        const sq = squareHits[0].object.userData.square as Square | undefined;
-        if (sq) {
-          onSquareClickRef.current(sq);
-        }
+      onClearAnnotationsRef.current?.();
+      if (!interactiveRef.current) return;
+      const sq = raycastSquare(e.clientX, e.clientY);
+      if (sq) {
+        onSquareClickRef.current(sq);
       }
     };
 
+    renderer.domElement.addEventListener('contextmenu', handleContextMenu);
     renderer.domElement.addEventListener('pointerdown', handlePointerDown);
     renderer.domElement.addEventListener('pointerup', handlePointerUp);
 
@@ -431,6 +480,7 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
     return () => {
       cancelAnimationFrame(animId);
       resizeObserver.disconnect();
+      renderer.domElement.removeEventListener('contextmenu', handleContextMenu);
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
       controls.dispose();
@@ -503,7 +553,7 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
     const s = sceneRef.current;
     if (!s) return;
 
-    const chess = new Chess(fen);
+    const chess = createSafeChess(fen);
     const board = chess.board();
     const nextPieces: { key: string; sq: Square; type: AnyPieceSymbol; color: Color }[] = [];
 
@@ -625,10 +675,14 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
     const s = sceneRef.current;
     if (!s) return;
 
-    // Reset square highlights
+    // Reset square highlights (annotations take visual priority when user draws them)
     for (const [sq, hl] of s.highlightMeshes) {
       const mat = hl.material as THREE.MeshBasicMaterial;
-      if (checkSquare === sq) {
+      const ann = highlightedSquares[sq];
+      if (ann) {
+        mat.color.set(ANNOTATION_HEX[ann]);
+        mat.opacity = 0.62;
+      } else if (checkSquare === sq) {
         mat.color.set('#ef4444');
         mat.opacity = 0.65;
       } else if (selectedSquare === sq) {
@@ -689,41 +743,47 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
       s.arrowGroup.remove(child);
     }
 
-    // Render 3D Best Move Arrow (Analysis Mode)
-    if (bestMoveArrow) {
-      const fromPos = squareToWorld(bestMoveArrow.from);
-      const toPos = squareToWorld(bestMoveArrow.to);
+    const renderArrow3D = (from: string, to: string, colorHex: string, yHeight: number) => {
+      const fromPos = squareToWorld(from);
+      const toPos = squareToWorld(to);
       const dir = new THREE.Vector3().subVectors(toPos, fromPos);
       const totalLen = dir.length();
-      if (totalLen > 0.2) {
-        const headLen = 0.42;
-        const shaftLen = Math.max(0.1, totalLen - headLen);
-        const angle = Math.atan2(dir.x, dir.z);
+      if (totalLen <= 0.2) return;
+      const headLen = 0.42;
+      const shaftLen = Math.max(0.1, totalLen - headLen);
+      const angle = Math.atan2(dir.x, dir.z);
 
-        const arrowMat = new THREE.MeshBasicMaterial({
-          color: '#22c55e',
-          transparent: true,
-          opacity: 0.88,
-        });
+      const arrowMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.88,
+      });
 
-        const shaftGeo = new THREE.CylinderGeometry(0.07, 0.07, shaftLen, 12);
-        shaftGeo.rotateX(Math.PI / 2);
-        const shaft = new THREE.Mesh(shaftGeo, arrowMat);
-        const mid = fromPos.clone().addScaledVector(dir.clone().normalize(), shaftLen / 2);
-        shaft.position.set(mid.x, 0.28, mid.z);
-        shaft.rotation.y = angle;
-        s.arrowGroup.add(shaft);
+      const shaftGeo = new THREE.CylinderGeometry(0.07, 0.07, shaftLen, 12);
+      shaftGeo.rotateX(Math.PI / 2);
+      const shaft = new THREE.Mesh(shaftGeo, arrowMat);
+      const mid = fromPos.clone().addScaledVector(dir.clone().normalize(), shaftLen / 2);
+      shaft.position.set(mid.x, yHeight, mid.z);
+      shaft.rotation.y = angle;
+      s.arrowGroup.add(shaft);
 
-        const headGeo = new THREE.ConeGeometry(0.2, headLen, 16);
-        headGeo.rotateX(Math.PI / 2);
-        const head = new THREE.Mesh(headGeo, arrowMat.clone());
-        const headPos = fromPos.clone().addScaledVector(dir.clone().normalize(), shaftLen + headLen / 2);
-        head.position.set(headPos.x, 0.28, headPos.z);
-        head.rotation.y = angle;
-        s.arrowGroup.add(head);
-      }
+      const headGeo = new THREE.ConeGeometry(0.2, headLen, 16);
+      headGeo.rotateX(Math.PI / 2);
+      const head = new THREE.Mesh(headGeo, arrowMat.clone());
+      const headPos = fromPos.clone().addScaledVector(dir.clone().normalize(), shaftLen + headLen / 2);
+      head.position.set(headPos.x, yHeight, headPos.z);
+      head.rotation.y = angle;
+      s.arrowGroup.add(head);
+    };
+
+    // Render user right-click drawn Chess.com arrows + Best Move Arrow
+    for (const arr of drawnArrows) {
+      renderArrow3D(arr.from, arr.to, ANNOTATION_HEX[arr.color], 0.24);
     }
-  }, [selectedSquare, legalMoves, lastMove, checkSquare, bestMoveArrow]);
+    if (bestMoveArrow) {
+      renderArrow3D(bestMoveArrow.from, bestMoveArrow.to, '#22c55e', 0.3);
+    }
+  }, [selectedSquare, legalMoves, lastMove, checkSquare, bestMoveArrow, highlightedSquares, drawnArrows]);
 
   return (
     <div

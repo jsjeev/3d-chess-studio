@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, Component, ReactNode } from 'react';
 import { Chess, Color, PieceSymbol, Square } from 'chess.js';
 import {
+  BookOpen,
   Bot,
   ChevronFirst,
   ChevronLast,
@@ -18,6 +19,7 @@ import {
   Microscope,
   MinusCircle,
   PlusCircle,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Scale,
@@ -38,17 +40,24 @@ import {
   EXOTIC_PIECES,
   ExoticPieceMap,
   applyHybridMove,
+  createSafeChess,
   getHybridLegalMoves,
   isExoticType,
   isInCheckHybrid,
 } from '../shared/fairyPieces';
+import { BOARD_VARIANTS, HILL_SQUARES, getVariantConfig } from '../shared/variants';
 import {
   applyExtremeBoardPower,
   applySingleBoardPieceEdit,
   ExtremeBoardPowerId,
   StaffMatchPowerId,
 } from '../shared/extremePowers';
-import { getRolePermissions, isStaffRole } from '../shared/roles';
+import { getRolePermissions, getRoleRank, isStaffRole } from '../shared/roles';
+import {
+  CHESS_LESSONS,
+  CHESS_PUZZLES,
+  InteractiveChallenge,
+} from './constants/lessonsAndPuzzles';
 import { engineClient } from './engine/engineClient';
 import {
   acceptFairPlayPolicy,
@@ -59,7 +68,10 @@ import {
 import { onlineClient, ServerRoomPayload } from './services/onlineClient';
 import {
   AnalyzedMove,
+  AnnotationColor,
   AuthProviders,
+  BoardAnnotationArrow,
+  BoardVariantId,
   BotDifficulty,
   EloDeltaSummary,
   EngineLine,
@@ -80,6 +92,7 @@ import { AnalysisPanel } from './components/AnalysisPanel';
 import { AuthModal } from './components/AuthModal';
 import { CameraPreset, ChessBoard3D } from './components/ChessBoard3D';
 import { ChessBoard2D } from './components/ChessBoard2D';
+import { ConfettiBurst } from './components/ConfettiBurst';
 import { EvalBar } from './components/EvalBar';
 import { FairPlayModal } from './components/FairPlayModal';
 import { LeaderboardModal } from './components/LeaderboardModal';
@@ -129,7 +142,7 @@ function getCapturedAndMaterial(fen: string) {
     w: { p: 0, n: 0, b: 0, r: 0, q: 0 },
     b: { p: 0, n: 0, b: 0, r: 0, q: 0 },
   };
-  const chess = new Chess(fen);
+  const chess = createSafeChess(fen);
   for (const row of chess.board()) {
     for (const sq of row) {
       if (!sq || sq.type === 'k') continue;
@@ -157,6 +170,49 @@ function getCapturedAndMaterial(fen: string) {
     capturedByBlack,
     diff: wMat - bMat,
   };
+}
+
+class SafeBoardBoundary extends Component<
+  { children: ReactNode; onRecover: () => void },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          style={{
+            flex: 1,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 10,
+            padding: 20,
+            textAlign: 'center',
+          }}
+        >
+          <strong>Board recovered from an extreme position error.</strong>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => {
+              this.setState({ hasError: false });
+              this.props.onRecover();
+            }}
+          >
+            Reload Board
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export function App() {
@@ -227,10 +283,27 @@ export function App() {
   const [botColorPref, setBotColorPref] = useState<'w' | 'b' | 'random'>('w');
   const [playerSideInBot, setPlayerSideInBot] = useState<PlayerColor>('w');
   const [botThinking, setBotThinking] = useState(false);
+  const [variantId, setVariantId] = useState<BoardVariantId>('standard');
   const [timeControlId, setTimeControlId] = useState<string>('rapid-10');
   const [clocks, setClocks] = useState<{ w: number; b: number }>({ w: 600, b: 600 });
   const [autoFlipOffline, setAutoFlipOffline] = useState(false);
   const [hintArrow, setHintArrow] = useState<{ from: string; to: string } | null>(null);
+  const [highlightedSquares, setHighlightedSquares] = useState<Record<string, AnnotationColor>>({});
+  const [drawnArrows, setDrawnArrows] = useState<BoardAnnotationArrow[]>([]);
+  const [confettiState, setConfettiState] = useState<{ key: number; text: string | null }>({
+    key: 0,
+    text: null,
+  });
+  const [sadNotice, setSadNotice] = useState<string | null>(null);
+  const [activeLessonIndex, setActiveLessonIndex] = useState(0);
+  const [activePuzzleIndex, setActivePuzzleIndex] = useState(0);
+  const [challengeStatus, setChallengeStatus] = useState<{
+    state: 'playing' | 'solved' | 'wrong';
+    message: string;
+  }>({ state: 'playing', message: '' });
+  const [challengeShowHint, setChallengeShowHint] = useState(false);
+  const [solvedChallengeIds, setSolvedChallengeIds] = useState<Record<string, boolean>>({});
+  const lastKnownRoleRef = useRef<string | null>(null);
 
   // Online Multiplayer State
   const [playerName, setPlayerName] = useState('Player');
@@ -256,7 +329,7 @@ export function App() {
     b: null,
   });
   const [chatMessages, setChatMessages] = useState<
-    { senderName: string; senderTitle?: string | null; text: string; ts: number }[]
+    { senderName: string; senderTitle?: string | null; senderRole?: string; text: string; ts: number }[]
   >([]);
   const [chatInput, setChatInput] = useState('');
   const [rematchOfferedBy, setRematchOfferedBy] = useState<PlayerColor | null>(null);
@@ -339,7 +412,7 @@ export function App() {
     return moveHistory[idx].exoticAfter ?? {};
   }, [mode, exploreFen, viewPly, moveHistory, baseExoticPieces]);
 
-  const displayedChess = useMemo(() => new Chess(displayedFen), [displayedFen]);
+  const displayedChess = useMemo(() => createSafeChess(displayedFen), [displayedFen]);
 
   const displayedInCheck = useMemo(
     () => isInCheckHybrid(displayedFen, displayedExoticPieces),
@@ -390,7 +463,7 @@ export function App() {
   }, [mode, engineEnabled, showBestArrow, engineLines, hintArrow]);
 
   const currentPgn = useMemo(() => {
-    const c = new Chess(baseFen === START_FEN ? undefined : baseFen);
+    const c = createSafeChess(baseFen === START_FEN ? undefined : baseFen);
     for (const m of moveHistory) {
       try {
         c.move({ from: m.from, to: m.to, promotion: m.promotion });
@@ -407,6 +480,9 @@ export function App() {
     if (mode === 'analysis') return true;
     if (gameOver) return false;
     if (viewPly !== moveHistory.length) return false;
+    if (mode === 'lessons' || mode === 'puzzles') {
+      return challengeStatus.state !== 'solved';
+    }
     if ((mode === 'bot' || mode === 'offline') && rolePerms.canSpawnStandardPieces && ownerEditMode !== null) {
       return true;
     }
@@ -432,6 +508,7 @@ export function App() {
     gameOver,
     viewPly,
     moveHistory.length,
+    challengeStatus.state,
     botThinking,
     displayedChess,
     playerSideInBot,
@@ -445,6 +522,60 @@ export function App() {
   useEffect(() => {
     soundManager.enabled = soundEnabled;
   }, [soundEnabled]);
+
+  // Detect live promotion / demotion when user profile refreshes
+  useEffect(() => {
+    if (!currentUser?.role) {
+      lastKnownRoleRef.current = null;
+      return;
+    }
+    const prevRole = lastKnownRoleRef.current;
+    if (prevRole && prevRole !== currentUser.role) {
+      const prevRank = getRoleRank(prevRole);
+      const nextRank = getRoleRank(currentUser.role);
+      if (nextRank > prevRank) {
+        soundManager.playPromotionCelebration();
+        setConfettiState((p) => ({ key: p.key + 1, text: `Promoted to ${currentUser.title}!` }));
+      } else if (nextRank < prevRank) {
+        soundManager.playSadDemote();
+        setSadNotice(`Role changed to ${currentUser.title}`);
+      }
+    }
+    lastKnownRoleRef.current = currentUser.role;
+  }, [currentUser?.role, currentUser?.title]);
+
+  useEffect(() => {
+    if (!sadNotice) return;
+    const t = setTimeout(() => setSadNotice(null), 4200);
+    return () => clearTimeout(t);
+  }, [sadNotice]);
+
+  const toggleHighlight = useCallback((square: string, color: AnnotationColor) => {
+    setHighlightedSquares((prev) => {
+      const next = { ...prev };
+      if (next[square] === color) {
+        delete next[square];
+      } else {
+        next[square] = color;
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleArrow = useCallback((from: string, to: string, color: AnnotationColor) => {
+    setDrawnArrows((prev) => {
+      const exists = prev.some((a) => a.from === from && a.to === to && a.color === color);
+      if (exists) {
+        return prev.filter((a) => !(a.from === from && a.to === to && a.color === color));
+      }
+      return [...prev.filter((a) => !(a.from === from && a.to === to)), { from, to, color }];
+    });
+  }, []);
+
+  const clearAnnotations = useCallback(() => {
+    setHighlightedSquares({});
+    setDrawnArrows([]);
+  }, []);
 
   // Check URL query ?room=CODE, ?auth_token=..., ?auth_error=... and restore user session
   useEffect(() => {
@@ -526,6 +657,21 @@ export function App() {
     []
   );
 
+  const playOutcomeSound = useCallback(
+    (result: '1-0' | '0-1' | '1/2-1/2' | '*', mySide?: PlayerColor | null) => {
+      if (result === '1/2-1/2' || result === '*' || !mySide) {
+        soundManager.playGameEnd();
+        return;
+      }
+      if ((result === '1-0' && mySide === 'w') || (result === '0-1' && mySide === 'b')) {
+        soundManager.playWin();
+      } else {
+        soundManager.playLoss();
+      }
+    },
+    []
+  );
+
   const playSoundForMove = useCallback((san: string, flags: string, isEnd: boolean) => {
     if (isEnd) {
       soundManager.playGameEnd();
@@ -542,13 +688,44 @@ export function App() {
     }
   }, []);
 
+  const loadChallenge = useCallback(
+    (item: InteractiveChallenge) => {
+      gameSessionIdRef.current += 1;
+      setBotThinking(false);
+      setOwnerEditMode(null);
+      const exoticCopy = item.exoticPieces ? { ...item.exoticPieces } : {};
+      baseStateRef.current = { fen: item.fen, exotic: exoticCopy };
+      setBaseFen(item.fen);
+      setBaseExoticPieces(exoticCopy);
+      setMoveHistory([]);
+      setViewPly(0);
+      setExploreFen(null);
+      setExploreLastMove(null);
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setGameOver(null);
+      setHintArrow(null);
+      clearAnnotations();
+      setChallengeStatus({ state: 'playing', message: '' });
+      setChallengeShowHint(false);
+      const turnSide = createSafeChess(item.fen).turn();
+      setOrientation(turnSide);
+      setCameraPreset(turnSide === 'w' ? 'white' : 'black');
+      setCameraTrigger((t) => t + 1);
+    },
+    [clearAnnotations]
+  );
+
   const resetLocalGame = useCallback(
-    (targetMode: 'bot' | 'offline', customTcId?: string) => {
+    (targetMode: 'bot' | 'offline', customTcId?: string, customVariantId?: BoardVariantId) => {
       gameSessionIdRef.current += 1;
       savedCurrentGameRef.current = false;
       setBotThinking(false);
-      setBaseFen(START_FEN);
-      setBaseExoticPieces({});
+      const vCfg = getVariantConfig(customVariantId ?? variantId);
+      const vExotic = { ...vCfg.exoticPieces };
+      baseStateRef.current = { fen: vCfg.fen, exotic: vExotic };
+      setBaseFen(vCfg.fen);
+      setBaseExoticPieces(vExotic);
       setOwnerEditMode(null);
       setMoveHistory([]);
       setViewPly(0);
@@ -558,6 +735,7 @@ export function App() {
       setPendingPromotion(null);
       setGameOver(null);
       setHintArrow(null);
+      clearAnnotations();
       setAnalyzedMoves([]);
       setGameSummary(null);
 
@@ -577,14 +755,16 @@ export function App() {
         setCameraTrigger((t) => t + 1);
       }
     },
-    [botColorPref, timeControlId]
+    [botColorPref, timeControlId, variantId, clearAnnotations]
   );
 
   const switchMode = (nextMode: GameMode) => {
     if (nextMode === mode) return;
+    soundManager.playClick();
     setSelectedSquare(null);
     setPendingPromotion(null);
     setHintArrow(null);
+    clearAnnotations();
 
     if (mode === 'online' && onlineRoom.roomCode) {
       onlineClient.send({ type: 'leave_room', roomCode: onlineRoom.roomCode }).catch(() => {});
@@ -606,6 +786,10 @@ export function App() {
       resetLocalGame('bot');
     } else if (nextMode === 'offline') {
       resetLocalGame('offline');
+    } else if (nextMode === 'lessons') {
+      loadChallenge(CHESS_LESSONS[activeLessonIndex] ?? CHESS_LESSONS[0]);
+    } else if (nextMode === 'puzzles') {
+      loadChallenge(CHESS_PUZZLES[activePuzzleIndex] ?? CHESS_PUZZLES[0]);
     } else if (nextMode === 'online') {
       gameSessionIdRef.current += 1;
       setBaseFen(START_FEN);
@@ -631,10 +815,54 @@ export function App() {
       if (!applied) return false;
 
       const moved = applied.move;
-      const nextChess = new Chess(applied.fen);
+      const nextChess = createSafeChess(applied.fen);
 
       setHintArrow(null);
       setSelectedSquare(null);
+
+      if (mode === 'lessons' || mode === 'puzzles') {
+        const list = mode === 'lessons' ? CHESS_LESSONS : CHESS_PUZZLES;
+        const active = list[mode === 'lessons' ? activeLessonIndex : activePuzzleIndex];
+        if (!active) return false;
+        const matchesMove =
+          from === active.solutionFrom &&
+          to === active.solutionTo &&
+          (!active.promotion || promotion === active.promotion);
+        if (!matchesMove) {
+          soundManager.playLoss();
+          setChallengeStatus({
+            state: 'wrong',
+            message: 'Not the best move — try again or use Hint!',
+          });
+          return false;
+        }
+        const rec: MoveRecord = {
+          ply: moveHistory.length + 1,
+          moveNumber: Math.floor(moveHistory.length / 2) + 1,
+          color: moved.color,
+          san: moved.san,
+          from: moved.from,
+          to: moved.to,
+          promotion: moved.promotion,
+          captured: moved.captured,
+          flags: moved.flags,
+          fenBefore,
+          fenAfter: applied.fen,
+          exoticBefore,
+          exoticAfter: applied.exoticPieces,
+        };
+        const nextHistory = [...moveHistory, rec];
+        setMoveHistory(nextHistory);
+        setViewPly(nextHistory.length);
+        setSolvedChallengeIds((prev) => ({ ...prev, [active.id]: true }));
+        setChallengeStatus({ state: 'solved', message: active.successMessage });
+        soundManager.playPromotionCelebration();
+        setConfettiState((p) => ({
+          key: p.key + 1,
+          text: mode === 'lessons' ? 'Lesson Complete!' : 'Puzzle Solved!',
+        }));
+        return true;
+      }
 
       if (mode === 'analysis') {
         const shouldExtendMain =
@@ -699,8 +927,24 @@ export function App() {
         setCameraTrigger((t) => t + 1);
       }
 
-      const over = applied.gameOver;
-      playSoundForMove(moved.san, moved.flags, Boolean(over));
+      let over = applied.gameOver;
+      if (
+        !over &&
+        variantId === 'king_of_the_hill' &&
+        moved.piece === 'k' &&
+        HILL_SQUARES.has(moved.to)
+      ) {
+        over = {
+          result: moved.color === 'w' ? '1-0' : '0-1',
+          reason: `King of the Hill (${moved.to.toUpperCase()})`,
+        };
+      }
+
+      if (over) {
+        playOutcomeSound(over.result, mode === 'bot' ? playerSideInBot : null);
+      } else {
+        playSoundForMove(moved.san, moved.flags, false);
+      }
 
       if (over) {
         setGameOver(over);
@@ -724,6 +968,9 @@ export function App() {
       displayedFen,
       displayedExoticPieces,
       mode,
+      activeLessonIndex,
+      activePuzzleIndex,
+      variantId,
       viewPly,
       moveHistory,
       exploreFen,
@@ -732,6 +979,7 @@ export function App() {
       autoFlipOffline,
       playerSideInBot,
       botDifficulty,
+      playOutcomeSound,
       playSoundForMove,
       persistGameResult,
     ]
@@ -865,6 +1113,7 @@ export function App() {
       const stdAtSquare = displayedChess.get(square);
       const ownerColor = exoticAtSquare?.color ?? stdAtSquare?.color;
       if (ownerColor && ownerColor === displayedChess.turn()) {
+        soundManager.playClick();
         setSelectedSquare(square);
       } else {
         setSelectedSquare(null);
@@ -984,7 +1233,7 @@ export function App() {
     const tcInitial = mode === 'online' ? clocks.w + clocks.b : timeControl.initialSeconds;
     if (tcInitial <= 0 || moveHistory.length === 0) return;
 
-    const turn = new Chess(
+    const turn = createSafeChess(
       moveHistory.length > 0 ? moveHistory[moveHistory.length - 1].fenAfter : baseFen
     ).turn();
 
@@ -1004,17 +1253,54 @@ export function App() {
     if (timeControl.initialSeconds <= 0 || moveHistory.length === 0) return;
     if (clocks.w <= 0) {
       setGameOver({ result: '0-1', reason: 'Time expired' });
-      soundManager.playGameEnd();
+      playOutcomeSound('0-1', mode === 'bot' ? playerSideInBot : null);
     } else if (clocks.b <= 0) {
       setGameOver({ result: '1-0', reason: 'Time expired' });
-      soundManager.playGameEnd();
+      playOutcomeSound('1-0', mode === 'bot' ? playerSideInBot : null);
     }
-  }, [mode, gameOver, timeControl.initialSeconds, moveHistory.length, clocks.w, clocks.b]);
+  }, [mode, gameOver, timeControl.initialSeconds, moveHistory.length, clocks.w, clocks.b, playerSideInBot, playOutcomeSound]);
 
   // Online WebSocket event subscription
   useEffect(() => {
     const unsub = onlineClient.subscribe((msg: ServerRoomPayload) => {
+      if (msg.type === 'room_missing') {
+        setOnlinePlayers({ w: null, b: null });
+        setOnlineRoom({
+          status: 'disconnected',
+          roomCode: null,
+          rated: false,
+          playerColor: null,
+          opponentConnected: false,
+          opponentName: 'Opponent',
+          drawOfferedBy: null,
+          eloUpdates: null,
+          error: msg.message ?? 'Room expired or server restarted. Returned cleanly to lobby.',
+        });
+        setOwnerEditMode(null);
+        setSelectedSquare(null);
+        setMoveHistory([]);
+        setViewPly(0);
+        setGameOver(null);
+        return;
+      }
+
       if (msg.type === 'error') {
+        if (typeof msg.message === 'string' && /room not found/i.test(msg.message)) {
+          setOnlinePlayers({ w: null, b: null });
+          setOnlineRoom({
+            status: 'disconnected',
+            roomCode: null,
+            rated: false,
+            playerColor: null,
+            opponentConnected: false,
+            opponentName: 'Opponent',
+            drawOfferedBy: null,
+            eloUpdates: null,
+            error: 'Room expired or server restarted. Returned cleanly to lobby.',
+          });
+          setOwnerEditMode(null);
+          return;
+        }
         setOnlineRoom((prev) => ({ ...prev, error: msg.message ?? 'Server error' }));
         return;
       }
@@ -1071,6 +1357,7 @@ export function App() {
           {
             senderName: msg.senderName ?? 'Player',
             senderTitle: msg.senderTitle ?? null,
+            senderRole: msg.senderRole ?? undefined,
             text: msg.text ?? '',
             ts: msg.ts ?? Date.now(),
           },
@@ -1114,8 +1401,9 @@ export function App() {
           setChatMessages((prev) => [
             ...prev.slice(-40),
             {
-              senderName: 'System',
-              senderTitle: currentUser?.title || 'Staff',
+              senderName: msg.actorName || 'System',
+              senderTitle: msg.actorTitle || null,
+              senderRole: msg.actorRole ?? undefined,
               text: msg.editNotice!,
               ts: Date.now(),
             },
@@ -1161,15 +1449,20 @@ export function App() {
 
         if (msg.type === 'game_start' || msg.type === 'room_created') {
           savedCurrentGameRef.current = false;
-          baseStateRef.current = { fen: START_FEN, exotic: msg.exoticPieces ?? {} };
-          setBaseFen(START_FEN);
+          const startFen = msg.fen ?? START_FEN;
+          baseStateRef.current = { fen: startFen, exotic: msg.exoticPieces ?? {} };
+          setBaseFen(startFen);
           setBaseExoticPieces(msg.exoticPieces ?? {});
+          if (msg.variant) {
+            setVariantId(msg.variant as BoardVariantId);
+          }
           setOwnerEditMode(null);
           setMoveHistory([]);
           setViewPly(0);
           setGameOver(null);
           setRematchOfferedBy(null);
           setSelectedSquare(null);
+          clearAnnotations();
           setOrientation(myColor);
           setCameraPreset(myColor === 'w' ? 'white' : 'black');
           setCameraTrigger((t) => t + 1);
@@ -1287,7 +1580,7 @@ export function App() {
             reason: msg.reason ?? 'Game Over',
             eloUpdates: msg.eloUpdates ?? null,
           });
-          soundManager.playGameEnd();
+          playOutcomeSound(msg.result, onlineColorRef.current);
 
           if (msg.eloUpdates) {
             fetchCurrentUser()
@@ -1318,7 +1611,7 @@ export function App() {
     });
 
     return unsub;
-  }, [playSoundForMove, persistGameResult]);
+  }, [playOutcomeSound, playSoundForMove, persistGameResult, clearAnnotations]);
 
   // Live Engine Evaluation in Analysis Mode
   useEffect(() => {
@@ -1484,7 +1777,7 @@ export function App() {
     const result: '1-0' | '0-1' = loser === 'w' ? '0-1' : '1-0';
     const reason = `${loser === 'w' ? 'White' : 'Black'} resigned`;
     setGameOver({ result, reason });
-    soundManager.playGameEnd();
+    playOutcomeSound(result, mode === 'bot' ? playerSideInBot : null);
     persistGameResult(
       mode === 'bot' ? 'bot' : 'offline',
       result,
@@ -1507,6 +1800,7 @@ export function App() {
   };
 
   const flipBoard = () => {
+    soundManager.playClick();
     const next = orientation === 'w' ? 'b' : 'w';
     setOrientation(next);
     setCameraPreset(next === 'w' ? 'white' : 'black');
@@ -1569,6 +1863,14 @@ export function App() {
 
   const statusText = useMemo(() => {
     if (gameOver) return `${gameOver.result} • ${gameOver.reason}`;
+    if (mode === 'lessons') {
+      const lesson = CHESS_LESSONS[activeLessonIndex];
+      return lesson ? `Lesson: ${lesson.title}` : 'Chess Lessons';
+    }
+    if (mode === 'puzzles') {
+      const puzzle = CHESS_PUZZLES[activePuzzleIndex];
+      return puzzle ? `Puzzle: ${puzzle.title}` : 'Tactical Puzzles';
+    }
     if (mode === 'online') {
       if (onlineRoom.status === 'waiting') return `Waiting in room ${onlineRoom.roomCode}...`;
       if (onlineRoom.status === 'searching') return 'Searching for online opponent...';
@@ -1585,7 +1887,17 @@ export function App() {
     if (mode === 'analysis' && exploreFen) return 'Analysis • Custom Variation';
     const turnLabel = displayedChess.turn() === 'w' ? 'White to move' : 'Black to move';
     return mode === 'analysis' ? `Analysis • ${turnLabel}` : turnLabel;
-  }, [gameOver, mode, onlineRoom, botThinking, botDifficulty, exploreFen, displayedChess]);
+  }, [
+    gameOver,
+    mode,
+    activeLessonIndex,
+    activePuzzleIndex,
+    onlineRoom,
+    botThinking,
+    botDifficulty,
+    exploreFen,
+    displayedChess,
+  ]);
 
   const getPieceDisplayName = (t: Exclude<AnyPieceSymbol, 'k'>) => {
     if (isExoticType(t)) return EXOTIC_PIECES[t].name;
@@ -1661,6 +1973,8 @@ export function App() {
 
   const staffPanelLabel = rolePerms.isOwner
     ? 'Owner Panel'
+    : currentUser?.role === 'co_owner'
+    ? 'Co-Owner Panel'
     : rolePerms.superAdminTier > 0
     ? `Super Admin T${rolePerms.superAdminTier}`
     : 'Admin Panel';
@@ -1715,9 +2029,14 @@ export function App() {
       { id: 'add_time', label: '+60s Clock', seconds: 60, show: rolePerms.canAddTime && (!isLiveOnline || timeControl.initialSeconds > 0 || onlineRoom.status === 'playing') },
       { id: 'add_time', label: '+5m Clock', seconds: 300, show: rolePerms.canUseExtremePowers },
       { id: 'drain_clock', label: 'Drain Opp (3s)', danger: true, show: rolePerms.canUseExtremePowers },
+      { id: 'claim_turn', label: 'Steal Turn (Mine)', show: rolePerms.canFlipTurn },
       { id: 'flip_turn', label: 'Force Turn', show: rolePerms.canFlipTurn },
       { id: 'promote_pawns', label: 'Pawns → Queens', show: rolePerms.canPromotePawns },
       { id: 'royal_escort', label: 'Royal Escort', show: rolePerms.canSpawnRoyalEscort },
+      { id: 'steal_piece', label: 'Steal Best Piece', show: rolePerms.canUseExtremePowers },
+      { id: 'meteor_strike', label: 'Meteor Strike (-3)', danger: true, show: rolePerms.canUseExtremePowers },
+      { id: 'dragon_squadron', label: 'Dragon Squadron', show: rolePerms.canUseExtremePowers },
+      { id: 'nightrider_cavalry', label: 'Nightriders', show: rolePerms.canUseExtremePowers },
       { id: 'amazon_swarm', label: 'Amazon Swarm', danger: true, show: rolePerms.canUseExtremePowers },
       { id: 'resurrect_army', label: 'Resurrect Army', show: rolePerms.canUseExtremePowers },
       { id: 'clear_enemy', label: 'Nuke Enemy Army', danger: true, show: rolePerms.canUseExtremePowers },
@@ -1725,11 +2044,13 @@ export function App() {
 
     return (
       <div className="owner-power-card" style={{ marginTop: 4 }}>
-        <div className="card-title" style={{ color: rolePerms.isOwner ? '#fbbf24' : '#7dd3fc' }}>
+        <div className="card-title" style={{ color: rolePerms.isOwner ? '#fbbf24' : currentUser?.role === 'co_owner' ? '#fdba74' : '#7dd3fc' }}>
           <span className="inline-flex-center">
-            {rolePerms.isOwner ? <Crown size={12} /> : <Flame size={12} />}
+            {rolePerms.isCoOwner ? <Crown size={12} /> : <Flame size={12} />}
             {rolePerms.isOwner
               ? 'Owner Extreme Powers'
+              : currentUser?.role === 'co_owner'
+              ? 'Co-Owner Extreme Powers'
               : `Super Admin T${rolePerms.superAdminTier} Powers`}
           </span>
           {isLiveOnline && (
@@ -1871,6 +2192,8 @@ export function App() {
 
   return (
     <div className={`app-shell ${isMobile ? 'is-mobile' : 'is-desktop'}`}>
+      <ConfettiBurst triggerKey={confettiState.key} bannerText={confettiState.text} />
+      {sadNotice && <div className="toast-sad-banner">{sadNotice}</div>}
       {/* Mobile Top Bar (Desktop uses the Chess.com Left Navigation Rail) */}
       {isMobile && (
         <header className="topbar">
@@ -1978,6 +2301,22 @@ export function App() {
               >
                 <Globe size={17} />
                 <span>Play Online</span>
+              </button>
+              <button
+                type="button"
+                className={`rail-nav-btn ${mode === 'lessons' ? 'is-active' : ''}`}
+                onClick={() => switchMode('lessons')}
+              >
+                <BookOpen size={17} />
+                <span>Lessons</span>
+              </button>
+              <button
+                type="button"
+                className={`rail-nav-btn ${mode === 'puzzles' ? 'is-active' : ''}`}
+                onClick={() => switchMode('puzzles')}
+              >
+                <Puzzle size={17} />
+                <span>Puzzles</span>
               </button>
               <button
                 type="button"
@@ -2297,37 +2636,49 @@ export function App() {
               </div>
             )}
 
-            {is2DMode ? (
-              <ChessBoard2D
-                fen={displayedFen}
-                exoticPieces={displayedExoticPieces}
-                orientation={orientation}
-                theme={theme}
-                selectedSquare={selectedSquare}
-                legalMoves={legalMovesForSelected}
-                lastMove={lastMove}
-                checkSquare={checkSquare}
-                bestMoveArrow={bestMoveArrow}
-                interactive={isBoardInteractive}
-                onSquareClick={handleSquareClick}
-              />
-            ) : (
-              <ChessBoard3D
-                fen={displayedFen}
-                exoticPieces={displayedExoticPieces}
-                orientation={orientation}
-                cameraPreset={cameraPreset}
-                cameraTrigger={cameraTrigger}
-                theme={theme}
-                selectedSquare={selectedSquare}
-                legalMoves={legalMovesForSelected}
-                lastMove={lastMove}
-                checkSquare={checkSquare}
-                bestMoveArrow={bestMoveArrow}
-                interactive={isBoardInteractive}
-                onSquareClick={handleSquareClick}
-              />
-            )}
+            <SafeBoardBoundary onRecover={() => resetLocalGame(mode === 'bot' ? 'bot' : 'offline')}>
+              {is2DMode ? (
+                <ChessBoard2D
+                  fen={displayedFen}
+                  exoticPieces={displayedExoticPieces}
+                  orientation={orientation}
+                  theme={theme}
+                  selectedSquare={selectedSquare}
+                  legalMoves={legalMovesForSelected}
+                  lastMove={lastMove}
+                  checkSquare={checkSquare}
+                  bestMoveArrow={bestMoveArrow}
+                  highlightedSquares={highlightedSquares}
+                  drawnArrows={drawnArrows}
+                  interactive={isBoardInteractive}
+                  onSquareClick={handleSquareClick}
+                  onToggleHighlight={toggleHighlight}
+                  onToggleArrow={toggleArrow}
+                  onClearAnnotations={clearAnnotations}
+                />
+              ) : (
+                <ChessBoard3D
+                  fen={displayedFen}
+                  exoticPieces={displayedExoticPieces}
+                  orientation={orientation}
+                  cameraPreset={cameraPreset}
+                  cameraTrigger={cameraTrigger}
+                  theme={theme}
+                  selectedSquare={selectedSquare}
+                  legalMoves={legalMovesForSelected}
+                  lastMove={lastMove}
+                  checkSquare={checkSquare}
+                  bestMoveArrow={bestMoveArrow}
+                  highlightedSquares={highlightedSquares}
+                  drawnArrows={drawnArrows}
+                  interactive={isBoardInteractive}
+                  onSquareClick={handleSquareClick}
+                  onToggleHighlight={toggleHighlight}
+                  onToggleArrow={toggleArrow}
+                  onClearAnnotations={clearAnnotations}
+                />
+              )}
+            </SafeBoardBoundary>
 
             {/* Always-clear 2D Mini Chessboard in the Left Corner (shown in 3D view) */}
             {!is2DMode && (!isMobile || mobileShowRadar) && (
@@ -2382,6 +2733,20 @@ export function App() {
                     onClick={() => switchMode('online')}
                   >
                     <Globe size={13} /> Online
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${mode === 'lessons' ? 'is-active' : ''}`}
+                    onClick={() => switchMode('lessons')}
+                  >
+                    <BookOpen size={13} /> Lessons
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn ${mode === 'puzzles' ? 'is-active' : ''}`}
+                    onClick={() => switchMode('puzzles')}
+                  >
+                    <Puzzle size={13} /> Puzzles
                   </button>
                   <button
                     type="button"
@@ -2456,6 +2821,26 @@ export function App() {
                   ))}
                 </div>
 
+                <label className="field-label">Game Variant</label>
+                <select
+                  className="control-select"
+                  value={variantId}
+                  onChange={(e) => {
+                    const nextVar = e.target.value as BoardVariantId;
+                    setVariantId(nextVar);
+                    resetLocalGame('bot', undefined, nextVar);
+                  }}
+                >
+                  {Object.values(BOARD_VARIANTS).map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name}
+                    </option>
+                  ))}
+                </select>
+                <div className="muted-text" style={{ marginBottom: 8 }}>
+                  {getVariantConfig(variantId).description}
+                </div>
+
                 <label className="field-label">Time Control</label>
                 <select
                   className="control-select"
@@ -2516,6 +2901,26 @@ export function App() {
               <div className="panel-card">
                 <div className="card-title">
                   <span>Offline Pass & Play</span>
+                </div>
+
+                <label className="field-label">Game Variant</label>
+                <select
+                  className="control-select"
+                  value={variantId}
+                  onChange={(e) => {
+                    const nextVar = e.target.value as BoardVariantId;
+                    setVariantId(nextVar);
+                    resetLocalGame('offline', undefined, nextVar);
+                  }}
+                >
+                  {Object.values(BOARD_VARIANTS).map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name}
+                    </option>
+                  ))}
+                </select>
+                <div className="muted-text" style={{ marginBottom: 8 }}>
+                  {getVariantConfig(variantId).description}
                 </div>
 
                 <label className="field-label">Time Control</label>
@@ -2715,6 +3120,22 @@ export function App() {
                       </button>
                     </div>
 
+                    <label className="field-label">Game Variant</label>
+                    <select
+                      className="control-select"
+                      value={variantId}
+                      onChange={(e) => setVariantId(e.target.value as BoardVariantId)}
+                    >
+                      {Object.values(BOARD_VARIANTS).map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.name}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="muted-text" style={{ marginBottom: 8 }}>
+                      {getVariantConfig(variantId).description}
+                    </div>
+
                     <label className="field-label">Time Control</label>
                     <select
                       className="control-select"
@@ -2761,17 +3182,18 @@ export function App() {
                             style={{ flex: 1 }}
                             onClick={() => {
                               if (!ensureOnlineReady(onlineRated)) return;
-                              onlineClient
-                                .send({
-                                  type: 'quick_match',
-                                  playerName,
-                                  rated: onlineRated,
-                                  fairPlayAccepted,
-                                  timeControl,
-                                })
-                                .catch((err) =>
-                                  setOnlineRoom((p) => ({ ...p, error: String(err.message || err) }))
-                                );
+                                onlineClient
+                                  .send({
+                                    type: 'quick_match',
+                                    playerName,
+                                    rated: onlineRated,
+                                    fairPlayAccepted,
+                                    timeControl,
+                                    variant: variantId,
+                                  })
+                                  .catch((err) =>
+                                    setOnlineRoom((p) => ({ ...p, error: String(err.message || err) }))
+                                  );
                             }}
                           >
                             <Globe size={14} /> Quick Match
@@ -2790,6 +3212,7 @@ export function App() {
                                   fairPlayAccepted,
                                   colorPref: onlineColorPref,
                                   timeControl,
+                                  variant: variantId,
                                 })
                                 .catch((err) =>
                                   setOnlineRoom((p) => ({ ...p, error: String(err.message || err) }))
@@ -2974,8 +3397,8 @@ export function App() {
                         ) : (
                           chatMessages.map((c, idx) => (
                             <div key={idx} className="chat-msg-line">
-                              {c.senderTitle && (
-                                <RoleBadge title={c.senderTitle} />
+                              {(c.senderTitle || c.senderRole) && (
+                                <RoleBadge role={c.senderRole} title={c.senderTitle} />
                               )}{' '}
                               <strong>{c.senderName}:</strong> {c.text}
                             </div>
@@ -3089,6 +3512,122 @@ export function App() {
                     )}
                   </>
                 )}
+              </div>
+            )}
+
+            {/* INTERACTIVE LESSONS & PUZZLES PANEL */}
+            {(!isMobile || mobileTab === 'play') && (mode === 'lessons' || mode === 'puzzles') && (
+              <div className="panel-card">
+                {(() => {
+                  const isLessons = mode === 'lessons';
+                  const list = isLessons ? CHESS_LESSONS : CHESS_PUZZLES;
+                  const idx = isLessons ? activeLessonIndex : activePuzzleIndex;
+                  const current = list[idx] ?? list[0];
+                  const solvedCount = list.filter((item) => solvedChallengeIds[item.id]).length;
+                  const selectItem = (nextIdx: number) => {
+                    soundManager.playClick();
+                    if (isLessons) setActiveLessonIndex(nextIdx);
+                    else setActivePuzzleIndex(nextIdx);
+                    loadChallenge(list[nextIdx]);
+                  };
+
+                  return (
+                    <>
+                      <div className="card-title">
+                        <span>
+                          {isLessons ? 'Interactive Lessons' : 'Tactical Puzzles'}
+                        </span>
+                        <span className="pill-badge">
+                          {solvedCount}/{list.length} Solved
+                        </span>
+                      </div>
+
+                      <div className="challenge-active-box">
+                        <div className="challenge-active-head">
+                          <strong>{current.title}</strong>
+                          <span className="pill-badge">{current.difficulty}</span>
+                        </div>
+                        <p className="muted-text" style={{ marginTop: 4 }}>
+                          {current.goal}
+                        </p>
+                        <div className="coach-tip-box">
+                          <strong>Coach Tip:</strong> {current.coachTip}
+                        </div>
+
+                        {challengeShowHint && (
+                          <div className="challenge-hint-box">
+                            <Lightbulb size={13} /> <span>{current.hint}</span>
+                          </div>
+                        )}
+
+                        {challengeStatus.message && (
+                          <div className={`challenge-feedback is-${challengeStatus.state}`}>
+                            {challengeStatus.message}
+                          </div>
+                        )}
+
+                        <div className="btn-row" style={{ marginTop: 8 }}>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => {
+                              soundManager.playClick();
+                              setChallengeShowHint(true);
+                              setHintArrow({
+                                from: current.solutionFrom,
+                                to: current.solutionTo,
+                              });
+                            }}
+                          >
+                            <Lightbulb size={13} /> Hint
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => {
+                              soundManager.playClick();
+                              loadChallenge(current);
+                            }}
+                          >
+                            <RotateCcw size={13} /> Retry
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            style={{ flex: 1 }}
+                            onClick={() => selectItem((idx + 1) % list.length)}
+                          >
+                            Next <ChevronRight size={13} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <label className="field-label" style={{ marginTop: 10 }}>
+                        {isLessons ? 'Curriculum' : 'Puzzle Set'}
+                      </label>
+                      <div className="lesson-list">
+                        {list.map((item, i) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className={`lesson-card-item ${i === idx ? 'is-active' : ''} ${
+                              solvedChallengeIds[item.id] ? 'is-solved' : ''
+                            }`}
+                            onClick={() => selectItem(i)}
+                          >
+                            <div>
+                              <strong>{item.title}</strong>
+                              <span>{item.difficulty}</span>
+                            </div>
+                            <span className="lesson-status-tag">
+                              {solvedChallengeIds[item.id] ? '✓ Solved' : 'Play'}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             )}
 
@@ -3297,6 +3836,8 @@ export function App() {
               <span>
                 {rolePerms.isOwner
                   ? 'Owner'
+                  : currentUser?.role === 'co_owner'
+                  ? 'Co-Owner'
                   : rolePerms.superAdminTier > 0
                   ? `SA T${rolePerms.superAdminTier}`
                   : 'Admin'}
@@ -3453,6 +3994,18 @@ export function App() {
               setOwnerPieceType(pieceType);
               setOwnerPieceColor(color);
               setOwnerEditMode('add');
+            }}
+            onRoleChangeEffect={(direction, username, newTitle) => {
+              if (direction === 'promoted') {
+                soundManager.playPromotionCelebration();
+                setConfettiState((p) => ({
+                  key: p.key + 1,
+                  text: `${username} promoted to ${newTitle}!`,
+                }));
+              } else {
+                soundManager.playSadDemote();
+                setSadNotice(`${username} demoted to ${newTitle}`);
+              }
             }}
             onClose={() => setShowStaffModal(false)}
           />

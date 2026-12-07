@@ -27,6 +27,7 @@ export const EXOTIC_PIECES: Record<ExoticPieceSymbol, ExoticPieceInfo>;
 export const EXOTIC_SYMBOLS: Set<string>;
 export const STANDARD_SYMBOLS: Set<string>;
 
+export function createSafeChess(fen?: string): import('chess.js').Chess;
 export function isExoticType(type: string): type is ExoticPieceSymbol;
 export function isInCheckHybrid(fen: string, exoticPieces?: ExoticPieceMap, colorOverride?: Color | null): boolean;
 export function getHybridLegalMoves(fen: string, exoticPieces?: ExoticPieceMap, square?: Square | null): HybridMove[];

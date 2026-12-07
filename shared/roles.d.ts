@@ -1,5 +1,6 @@
 export type UserRole =
   | 'owner'
+  | 'co_owner'
   | 'super_admin_3'
   | 'super_admin_2'
   | 'super_admin_1'
@@ -8,6 +9,7 @@ export type UserRole =
 
 export interface RolePermissions {
   isStaff: boolean;
+  isCoOwner: boolean;
   isOwner: boolean;
   superAdminTier: 0 | 1 | 2 | 3;
   canModeratePlayers: boolean;

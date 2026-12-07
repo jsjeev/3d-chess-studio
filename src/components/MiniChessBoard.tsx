@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Chess, Square } from 'chess.js';
+import { Square } from 'chess.js';
 import { Minimize2, Maximize2, Compass } from 'lucide-react';
-import { AnyPieceSymbol, ExoticPieceMap } from '../../shared/fairyPieces';
+import { AnyPieceSymbol, createSafeChess, ExoticPieceMap } from '../../shared/fairyPieces';
 import { BoardTheme, PlayerColor } from '../types/chess';
 import { PieceSvg } from './PieceSvg';
 
@@ -44,7 +44,7 @@ export const MiniChessBoard: React.FC<MiniChessBoardProps> = ({
     sizeMode === 'xs' ? 124 : sizeMode === 'sm' ? 168 : sizeMode === 'md' ? 224 : 280;
 
   const piecesMap = useMemo(() => {
-    const chess = new Chess(fen);
+    const chess = createSafeChess(fen);
     const board = chess.board();
     const map = new Map<Square, { type: AnyPieceSymbol; color: 'w' | 'b' }>();
     for (let r = 0; r < 8; r++) {
