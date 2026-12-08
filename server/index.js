@@ -42,7 +42,27 @@ const OPENING_ABORT_MS = 45_000;
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json());
-registerAuthRoutes(app);
+let wssRef = null;
+
+function broadcastPowerSealState() {
+  if (!wssRef) return;
+  for (const client of wssRef.clients) {
+    if (!client || client.readyState !== 1) continue;
+    const idn = resolveSocketIdentity(client, null);
+    const suppressed = db.isRolePowerDisabled(idn.role);
+    sendJson(client, {
+      type: 'power_seal_sync',
+      powersSuppressed: suppressed,
+      ...(idn.role === 'god' ? { godPowerLock: db.getPowerLockSettings() } : {}),
+    });
+  }
+}
+
+registerAuthRoutes(app, {
+  onPowerLockChange: () => {
+    broadcastPowerSealState();
+  },
+});
 
 const rooms = new Map();
 const quickMatchQueue = [];
@@ -238,6 +258,14 @@ function finalizeGame(room, result, reason, isAbort = false) {
         b: { before: bBefore, after: update.blackNew, delta: update.blackDelta },
       };
     }
+  }
+
+  if (room.rated && !isAbort && (plies >= 2 || room.forceRatedOnEnd)) {
+    if (room.players.w?.userId) db.awardCoins(room.players.w.userId, result === '1-0' ? 50 : 25);
+    if (room.players.b?.userId) db.awardCoins(room.players.b.userId, result === '0-1' ? 50 : 25);
+  } else if (!isAbort && plies >= 2) {
+    if (room.players.w?.userId) db.awardCoins(room.players.w.userId, 20);
+    if (room.players.b?.userId) db.awardCoins(room.players.b.userId, 20);
   }
 
   broadcastRoomState(room, 'game_over');
@@ -455,9 +483,18 @@ const POWER_MIN_RANK_CHECK = {
   meteor_strike: (p) => p.canUseExtremePowers,
   clear_enemy: (p) => p.canUseExtremePowers,
   resurrect_army: (p) => p.canUseExtremePowers,
+  smite_clock: (p) => p.canUseGodPowers,
+  god_ascension: (p) => p.canUseGodPowers,
+  god_snap: (p) => p.canUseGodPowers,
+  god_fortress: (p) => p.canUseGodPowers,
+  god_swap_armies: (p) => p.canUseGodPowers,
+  god_judgment: (p) => p.canUseGodPowers,
 };
 
 function executeRoomBoardEdit(room, actor, { action, square, pieceType, color }) {
+  if (db.isRolePowerDisabled(actor.role)) {
+    return { status: 403, error: 'All powers for your rank are currently disabled by God.' };
+  }
   const perms = getRolePermissions(actor.role);
   if (!perms.canSpawnStandardPieces) {
     return { status: 403, error: 'Super Admin Tier 1+ or Owner privileges required to edit pieces.' };
@@ -490,6 +527,9 @@ function executeRoomBoardEdit(room, actor, { action, square, pieceType, color })
 }
 
 function executeRoomExtremePower(room, actor, { power, targetColor, seconds }) {
+  if (db.isRolePowerDisabled(actor.role)) {
+    return { status: 403, error: 'All powers for your rank are currently disabled by God.' };
+  }
   const perms = getRolePermissions(actor.role);
   const check = POWER_MIN_RANK_CHECK[power];
   if (!check) {
@@ -511,7 +551,7 @@ function executeRoomExtremePower(room, actor, { power, targetColor, seconds }) {
 
   if (power === 'add_time') {
     const rawSec = Number(seconds || 60);
-    const addSec = perms.isOwner ? Math.max(15, Math.min(600, rawSec)) : Math.max(15, Math.min(180, rawSec));
+    const addSec = (perms.isGod || perms.isOwner) ? Math.max(15, Math.min(600, rawSec)) : Math.max(15, Math.min(180, rawSec));
     if (!room.timeControl || room.timeControl.initialSeconds <= 0) {
       room.timeControl = { id: 'custom-power', label: 'Staff Timed', initialSeconds: 300, incrementSeconds: 0 };
       room.clocks = { w: 300, b: 300 };
@@ -523,15 +563,25 @@ function executeRoomExtremePower(room, actor, { power, targetColor, seconds }) {
     return { ok: true, notice: editNotice };
   }
 
-  if (power === 'drain_clock') {
+  if (power === 'drain_clock' || power === 'smite_clock') {
     const victim = targetColor === 'w' || targetColor === 'b' ? (targetColor === 'w' ? 'b' : 'w') : (room.chess.turn() === 'w' ? 'b' : 'w');
     if (!room.timeControl || room.timeControl.initialSeconds <= 0) {
-      room.timeControl = { id: 'owner-blitz', label: 'Owner Blitz', initialSeconds: 300, incrementSeconds: 0 };
+      room.timeControl = { id: 'owner-blitz', label: 'God Blitz', initialSeconds: 300, incrementSeconds: 0 };
       room.clocks = { w: 300, b: 300 };
     }
-    room.clocks[victim] = 3;
+    const targetSec = power === 'smite_clock' ? 1 : 3;
+    room.clocks[victim] = targetSec;
+    if (power === 'smite_clock') {
+      const parts = room.chess.fen().split(' ');
+      parts[1] = side;
+      parts[3] = '-';
+      room.chess = createSafeChess(parts.join(' '));
+    }
     room.lastTickAt = Date.now();
-    const editNotice = `${actorLabel} drained ${victim === 'w' ? 'White' : 'Black'}'s clock to 0:03!`;
+    const editNotice =
+      power === 'smite_clock'
+        ? `${actorLabel} struck ${victim === 'w' ? 'White' : 'Black'} down to 0:01 & claimed the move!`
+        : `${actorLabel} drained ${victim === 'w' ? 'White' : 'Black'}'s clock to 0:03!`;
     broadcastRoomState(room, 'board_edited', { editNotice, ...actorMeta });
     return { ok: true, notice: editNotice };
   }
@@ -549,6 +599,26 @@ function executeRoomExtremePower(room, actor, { power, targetColor, seconds }) {
   broadcastRoomState(room, 'board_edited', { editNotice: boardRes.notice, ...actorMeta });
   return { ok: true, fen: room.chess.fen(), exoticPieces: room.exoticPieces, notice: boardRes.notice };
 }
+
+app.get('/api/rooms/public', (_req, res) => {
+  const list = Array.from(rooms.values())
+    .filter((r) => r.status === 'waiting' || r.status === 'playing')
+    .slice(0, 25)
+    .map((r) => ({
+      code: r.code,
+      status: r.status,
+      rated: Boolean(r.rated),
+      variant: r.variant || 'standard',
+      variantName: getVariantConfig(r.variant).name,
+      timeLabel: r.timeControl?.label || '10 + 0 Rapid',
+      spectatorCount: r.spectators ? r.spectators.size : 0,
+      players: {
+        w: formatPlayerSummary(r.players.w),
+        b: formatPlayerSummary(r.players.b),
+      },
+    }));
+  return res.json({ rooms: list });
+});
 
 app.get('/api/staff/rooms', (req, res) => {
   const actor = getAuthenticatedUser(req);
@@ -573,6 +643,9 @@ app.post('/api/staff/rooms/:code/kick', (req, res) => {
   if (!actor || !isStaffRole(actor.role)) {
     return res.status(403).json({ error: 'Staff privileges required.' });
   }
+  if (db.isRolePowerDisabled(actor.role)) {
+    return res.status(403).json({ error: 'All powers for your rank are currently disabled by God.' });
+  }
   const room = rooms.get(String(req.params.code || '').toUpperCase());
   if (!room) return res.status(404).json({ error: 'Room not found.' });
   const seat = req.body?.seat === 'b' ? 'b' : 'w';
@@ -586,6 +659,9 @@ app.post('/api/staff/rooms/:code/add-player', (req, res) => {
   if (!actor || !isStaffRole(actor.role)) {
     return res.status(403).json({ error: 'Staff privileges required.' });
   }
+  if (db.isRolePowerDisabled(actor.role)) {
+    return res.status(403).json({ error: 'All powers for your rank are currently disabled by God.' });
+  }
   const room = rooms.get(String(req.params.code || '').toUpperCase());
   if (!room) return res.status(404).json({ error: 'Room not found.' });
   const result = addPlayerToRoom(room, req.body?.identifier, req.body?.seat);
@@ -597,6 +673,9 @@ app.post('/api/staff/rooms/:code/end', (req, res) => {
   const actor = getAuthenticatedUser(req);
   if (!actor || !getRolePermissions(actor.role).canEndMatch) {
     return res.status(403).json({ error: 'Super Admin Tier 3 or Owner privileges required.' });
+  }
+  if (db.isRolePowerDisabled(actor.role)) {
+    return res.status(403).json({ error: 'All powers for your rank are currently disabled by God.' });
   }
   const room = rooms.get(String(req.params.code || '').toUpperCase());
   if (!room) return res.status(404).json({ error: 'Room not found.' });
@@ -644,6 +723,7 @@ if (fs.existsSync(DIST_DIR)) {
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
+wssRef = wss;
 wss.on('error', () => {});
 
 wss.on('connection', (ws, req) => {
@@ -966,6 +1046,10 @@ wss.on('connection', (ws, req) => {
     }
 
     if (type === 'owner_end_match') {
+      if (db.isRolePowerDisabled(callerIdentity.role)) {
+        sendJson(ws, { type: 'error', message: 'All powers for your rank are currently disabled by God.' });
+        return;
+      }
       if (!getRolePermissions(callerIdentity.role).canEndMatch) {
         sendJson(ws, { type: 'error', message: 'Super Admin Tier 3 or Owner privileges required.' });
         return;
@@ -981,6 +1065,10 @@ wss.on('connection', (ws, req) => {
     }
 
     if (type === 'staff_kick_player') {
+      if (db.isRolePowerDisabled(callerIdentity.role)) {
+        sendJson(ws, { type: 'error', message: 'All powers for your rank are currently disabled by God.' });
+        return;
+      }
       if (!isStaffRole(callerIdentity.role)) {
         sendJson(ws, { type: 'error', message: 'Staff privileges required.' });
         return;
@@ -997,6 +1085,10 @@ wss.on('connection', (ws, req) => {
     }
 
     if (type === 'staff_add_player') {
+      if (db.isRolePowerDisabled(callerIdentity.role)) {
+        sendJson(ws, { type: 'error', message: 'All powers for your rank are currently disabled by God.' });
+        return;
+      }
       if (!isStaffRole(callerIdentity.role)) {
         sendJson(ws, { type: 'error', message: 'Staff privileges required.' });
         return;

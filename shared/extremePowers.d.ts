@@ -12,9 +12,14 @@ export type ExtremeBoardPowerId =
   | 'steal_piece'
   | 'meteor_strike'
   | 'clear_enemy'
-  | 'resurrect_army';
+  | 'resurrect_army'
+  | 'god_ascension'
+  | 'god_snap'
+  | 'god_fortress'
+  | 'god_swap_armies'
+  | 'god_judgment';
 
-export type StaffMatchPowerId = ExtremeBoardPowerId | 'add_time' | 'drain_clock';
+export type StaffMatchPowerId = ExtremeBoardPowerId | 'add_time' | 'drain_clock' | 'smite_clock';
 
 export function applyExtremeBoardPower(
   fen: string,

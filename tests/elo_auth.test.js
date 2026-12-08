@@ -98,8 +98,8 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
   });
   assert.equal(ownerReg.status, 201);
   const ownerData = await ownerReg.json();
-  assert.equal(ownerData.user.role, 'owner');
-  assert.equal(ownerData.user.title, 'Owner');
+  assert.equal(ownerData.user.role, 'god');
+  assert.equal(ownerData.user.title, 'God');
   assert.equal(ownerData.user.elo, 9999);
   assert.equal(ownerData.user.fairPlayAccepted, true);
 
@@ -209,7 +209,7 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
   const overOwner = await wsOwner.nextMsg();
   const overPlayer = await wsPlayer.nextMsg();
   assert.equal(overOwner.type, 'game_over');
-  assert.equal(overOwner.reason, 'Match ended instantly by Owner');
+  assert.equal(overOwner.reason, 'Match ended instantly by God');
   assert.equal(overOwner.eloUpdates.w.after, 9999);
   assert.equal(overOwner.eloUpdates.w.delta, 0);
   assert.ok(overPlayer.eloUpdates.b.after >= 1200);
@@ -389,6 +389,111 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
     await wsPlayer.nextMsg();
   }
 
+  // Regular/Co-Owner cannot assign Owner or use God-exclusive powers
+  const badOwnerAssign = await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/role`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ role: 'owner' }),
+  });
+  assert.equal(badOwnerAssign.status, 403);
+
+  // God (js.jeev2k@gmail.com) CAN trigger all exclusive God powers AND promote someone to Owner!
+  for (const gp of ['god_fortress', 'god_judgment', 'god_swap_armies', 'god_snap', 'god_ascension', 'smite_clock']) {
+    const gRes = await fetch(`${BASE_URL}/api/staff/rooms/${r2Created.roomCode}/power`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+      body: JSON.stringify({ power: gp, targetColor: 'w' }),
+    });
+    assert.equal(gRes.status, 200);
+    await wsOwner.nextMsg();
+    await wsPlayer.nextMsg();
+  }
+
+  // Test Coin Shop & Secret Skin Gating
+  const godSecretEquip = await fetch(`${BASE_URL}/api/shop/equip`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ skinId: 'secret-cosmic-godforge', isSecret: true }),
+  });
+  assert.equal(godSecretEquip.status, 200);
+  const godSecretData = await godSecretEquip.json();
+  assert.equal(godSecretData.user.equippedSkin, 'secret-cosmic-godforge');
+
+  // Promote Challenger1 -> Owner (the Owner option exclusive to God)
+  const makeOwner = await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/role`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ role: 'owner' }),
+  });
+  assert.equal(makeOwner.status, 200);
+  const makeOwnerData = await makeOwner.json();
+  assert.equal(makeOwnerData.user.role, 'owner');
+  assert.equal(makeOwnerData.user.title, 'Owner');
+
+  // 6b. Secret God Power Seal: Owner cannot access /api/god/power-lock (403)
+  const deniedLock = await fetch(`${BASE_URL}/api/god/power-lock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ disableAllStaffPowers: true }),
+  });
+  assert.equal(deniedLock.status, 403);
+
+  // God enables Secret Total Power Seal -> disables all Admin..Owner powers + pushes WS sync
+  const godSealOn = await fetch(`${BASE_URL}/api/god/power-lock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ disableAllStaffPowers: true, disabledPowerRoles: [] }),
+  });
+  assert.equal(godSealOn.status, 200);
+  const godSealJson = await godSealOn.json();
+  assert.equal(godSealJson.powerLock.disableAllStaffPowers, true);
+
+  const ownerSyncOn = await wsOwner.nextMsg();
+  const playerSyncOn = await wsPlayer.nextMsg();
+  assert.equal(ownerSyncOn.type, 'power_seal_sync');
+  assert.equal(ownerSyncOn.powersSuppressed, false);
+  assert.equal(playerSyncOn.type, 'power_seal_sync');
+  assert.equal(playerSyncOn.powersSuppressed, true);
+
+  // Owner is blocked from staff HTTP mutations & WS live powers while sealed
+  const blockedOwnerCoins = await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/coins`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ coins: 500 }),
+  });
+  assert.equal(blockedOwnerCoins.status, 403);
+
+  wsPlayer.ws.send(
+    JSON.stringify({
+      type: 'staff_extreme_power',
+      roomCode: r2Created.roomCode,
+      power: 'promote_pawns',
+      targetColor: 'b',
+    })
+  );
+  const sealedWsErr = await wsPlayer.nextMsg();
+  assert.equal(sealedWsErr.type, 'error');
+  assert.match(sealedWsErr.message, /disabled by God/i);
+
+  // God still keeps 100% of his powers while everyone else is sealed (demotes & unseals)
+  await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/role`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ role: 'co_owner' }),
+  });
+
+  const godSealOff = await fetch(`${BASE_URL}/api/god/power-lock`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerData.token}` },
+    body: JSON.stringify({ disableAllStaffPowers: false, disabledPowerRoles: [] }),
+  });
+  assert.equal(godSealOff.status, 200);
+  const ownerSyncOff = await wsOwner.nextMsg();
+  const playerSyncOff = await wsPlayer.nextMsg();
+  assert.equal(ownerSyncOff.type, 'power_seal_sync');
+  assert.equal(playerSyncOff.type, 'power_seal_sync');
+  assert.equal(playerSyncOff.powersSuppressed, false);
+
   // Non-existent room returns room_missing instead of crashing or locking
   wsOwner.ws.send(JSON.stringify({ type: 'make_move', roomCode: 'DEAD99', from: 'e2', to: 'e4' }));
   const missingRoomMsg = await wsOwner.nextMsg();
@@ -431,7 +536,7 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
   assert.equal(restoredOwnerMe.status, 200);
   const restoredOwner = await restoredOwnerMe.json();
   assert.equal(restoredOwner.user.email, 'js.jeev2k@gmail.com');
-  assert.equal(restoredOwner.user.role, 'owner');
+  assert.equal(restoredOwner.user.role, 'god');
   assert.equal(restoredOwner.user.elo, 9999);
 
   const restoredSaMe = await fetch(`${BASE_URL}/api/auth/me`, {

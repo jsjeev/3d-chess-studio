@@ -63,6 +63,9 @@ export function createSessionToken(userOrId) {
             losses: userObj.losses,
             draws: userObj.draws,
             ratedGames: userObj.ratedGames,
+            coins: userObj.coins ?? 250,
+            unlockedSkins: userObj.unlockedSkins || ['classic-boxwood'],
+            equippedSkin: userObj.equippedSkin || 'classic-boxwood',
             fairPlayAccepted: Boolean(userObj.fairPlayAccepted),
           },
         }
@@ -145,7 +148,7 @@ function getOAuthConfig() {
   };
 }
 
-export function registerAuthRoutes(app) {
+export function registerAuthRoutes(app, options = {}) {
   app.get('/api/auth/providers', (_req, res) => {
     const cfg = getOAuthConfig();
     res.json({
@@ -398,8 +401,8 @@ export function registerAuthRoutes(app) {
     res.status(201).json({ ok: true, reportId: report.id });
   });
 
-  // Staff (Owner + Admin) Endpoints
-  function requireStaff(req, res) {
+  // Staff (God + Owner + Admin) Endpoints
+  function requireStaff(req, res, { allowSuppressed = false } = {}) {
     const user = getAuthenticatedUser(req);
     if (!user) {
       res.status(401).json({ error: 'Sign in required.' });
@@ -407,6 +410,10 @@ export function registerAuthRoutes(app) {
     }
     if (!isStaffRole(user.role)) {
       res.status(403).json({ error: 'Staff privileges required.' });
+      return null;
+    }
+    if (!allowSuppressed && db.isRolePowerDisabled(user.role)) {
+      res.status(403).json({ error: 'All powers for your rank are currently disabled by God.' });
       return null;
     }
     return user;
@@ -429,12 +436,46 @@ export function registerAuthRoutes(app) {
   }
 
   app.get('/api/staff/overview', (req, res) => {
-    const actor = requireStaff(req, res);
+    const actor = requireStaff(req, res, { allowSuppressed: true });
     if (!actor) return;
     res.json({
       users: db.listUsers(),
       reports: db.listReports(),
+      ...(actor.role === 'god' ? { godPowerLock: db.getPowerLockSettings() } : {}),
     });
+  });
+
+  app.get('/api/god/power-lock', (req, res) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) return res.status(401).json({ error: 'Sign in required.' });
+    if (user.role !== 'god') {
+      return res.status(403).json({ error: 'Exclusive God ability required.' });
+    }
+    return res.json({ powerLock: db.getPowerLockSettings() });
+  });
+
+  app.post('/api/god/power-lock', (req, res) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) return res.status(401).json({ error: 'Sign in required.' });
+    if (user.role !== 'god') {
+      return res.status(403).json({ error: 'Exclusive God ability required.' });
+    }
+    const current = db.getPowerLockSettings();
+    const nextDisableAll =
+      typeof req.body?.disableAllStaffPowers === 'boolean'
+        ? req.body.disableAllStaffPowers
+        : current.disableAllStaffPowers;
+    const nextDisabledRoles = Array.isArray(req.body?.disabledPowerRoles)
+      ? req.body.disabledPowerRoles
+      : current.disabledPowerRoles;
+    const updated = db.setPowerLockSettings({
+      disableAllStaffPowers: nextDisableAll,
+      disabledPowerRoles: nextDisabledRoles,
+    });
+    if (typeof options.onPowerLockChange === 'function') {
+      options.onPowerLockChange(updated);
+    }
+    return res.json({ powerLock: updated, user: db.sanitizeUser(user) });
   });
 
   app.post('/api/staff/users/:id/role', (req, res) => {
@@ -456,8 +497,10 @@ export function registerAuthRoutes(app) {
     }
     const target = db.findUserById(req.params.id);
     if (!target) return res.status(404).json({ error: 'User not found.' });
-    if (target.role === 'owner') return res.status(403).json({ error: 'Owner Elo is locked at 9999.' });
-    if (actor.role !== 'owner' && !canModerateTarget(actor.role, target.role, false)) {
+    if (target.role === 'god' || target.role === 'owner') {
+      return res.status(403).json({ error: `${target.title} Elo is locked at 9999.` });
+    }
+    if (actor.role !== 'god' && actor.role !== 'owner' && !canModerateTarget(actor.role, target.role, false)) {
       return res.status(403).json({ error: 'Cannot adjust Elo for an equal or higher rank.' });
     }
     const result = db.setUserElo(target.id, req.body?.elo);
@@ -487,6 +530,64 @@ export function registerAuthRoutes(app) {
     }
     const result = db.setUserMute(target.id, Boolean(req.body?.muted));
     return res.json({ user: result.user });
+  });
+
+  app.post('/api/staff/users/:id/coins', (req, res) => {
+    const actor = requireStaff(req, res);
+    if (!actor) return;
+    const perms = getRolePermissions(actor.role);
+    if (!perms.canUseGodPowers && !perms.isOwner) {
+      return res.status(403).json({ error: 'Owner or God privileges required.' });
+    }
+    const result = db.setUserCoins(req.params.id, req.body?.coins);
+    if (result.error) return res.status(400).json({ error: result.error });
+    return res.json({ user: result.user });
+  });
+
+  app.post('/api/shop/reward', (req, res) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) return res.status(401).json({ error: 'Sign in required.' });
+    const amt = Math.max(1, Math.min(150, Math.round(Number(req.body?.amount) || 0)));
+    const updated = db.awardCoins(user.id, amt);
+    return res.json({ user: updated });
+  });
+
+  app.post('/api/shop/buy', (req, res) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) return res.status(401).json({ error: 'Sign in to buy skins with your Coins.' });
+    const perms = getRolePermissions(user.role);
+    const skinId = String(req.body?.skinId || '').trim();
+    const price = Number(req.body?.price || 0);
+    const isSecret = Boolean(req.body?.isSecret);
+    if (!skinId) return res.status(400).json({ error: 'skinId required.' });
+    const result = db.buyPieceSkin(
+      user.id,
+      skinId,
+      price,
+      isSecret,
+      perms.hasAllPublicSkins,
+      perms.hasSecretSkins
+    );
+    if (result.error) return res.status(400).json({ error: result.error });
+    return res.json({ user: result.user, token: createSessionToken(db.findUserById(user.id)) });
+  });
+
+  app.post('/api/shop/equip', (req, res) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) return res.status(401).json({ error: 'Sign in to save equipped skin.' });
+    const perms = getRolePermissions(user.role);
+    const skinId = String(req.body?.skinId || '').trim();
+    const isSecret = Boolean(req.body?.isSecret);
+    if (!skinId) return res.status(400).json({ error: 'skinId required.' });
+    const result = db.equipPieceSkin(
+      user.id,
+      skinId,
+      isSecret,
+      perms.hasAllPublicSkins,
+      perms.hasSecretSkins
+    );
+    if (result.error) return res.status(400).json({ error: result.error });
+    return res.json({ user: result.user, token: createSessionToken(db.findUserById(user.id)) });
   });
 
   app.post('/api/staff/reports/:id/resolve', (req, res) => {

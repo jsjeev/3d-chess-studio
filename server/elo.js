@@ -32,8 +32,8 @@ export function calculateEloUpdate(white, black, result) {
   const wDelta = Math.round(wK * (wScore - wExp));
   const bDelta = Math.round(bK * (bScore - bExp));
 
-  const whiteIsOwner = white.role === 'owner';
-  const blackIsOwner = black.role === 'owner';
+  const whiteIsOwner = white.role === 'god' || white.role === 'owner';
+  const blackIsOwner = black.role === 'god' || black.role === 'owner';
 
   const whiteNew = whiteIsOwner
     ? OWNER_MAX_ELO

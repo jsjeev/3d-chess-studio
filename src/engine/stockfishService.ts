@@ -220,6 +220,61 @@ class StockfishService {
     this.queue = next.catch(() => {});
     return next;
   }
+
+  public async pickBotMove(fen: string, targetElo = 1500, timeLimitMs = 550): Promise<string | null> {
+    if (!this.isAvailable()) return null;
+    const clampedElo = Math.max(400, Math.min(3190, Math.round(targetElo)));
+    const depth = clampedElo >= 2400 ? 12 : clampedElo >= 1900 ? 8 : clampedElo >= 1400 ? 5 : 2;
+    const runTask = async (): Promise<string | null> => {
+      const w = await this.ensureReady();
+      return new Promise<string | null>((resolve) => {
+        let settled = false;
+        let bestMove: string | null = null;
+        const done = (mv: string | null) => {
+          if (settled) return;
+          settled = true;
+          this.listeners.delete(onLine);
+          clearTimeout(timer);
+          resolve(mv);
+        };
+        const timer = setTimeout(() => {
+          try {
+            w.postMessage('stop');
+          } catch {
+            // ignore
+          }
+          setTimeout(() => done(bestMove), 50);
+        }, Math.max(250, timeLimitMs));
+        const onLine = (text: string) => {
+          if (text.startsWith('bestmove ')) {
+            const mv = text.split(/\s+/)[1];
+            done(mv && mv !== '(none)' ? mv : null);
+          } else if (text.includes(' pv ')) {
+            const m = text.match(/\bpv (\S+)/);
+            if (m) bestMove = m[1];
+          }
+        };
+        this.listeners.add(onLine);
+        try {
+          w.postMessage('stop');
+          w.postMessage('setoption name MultiPV value 1');
+          if (clampedElo >= 1320 && clampedElo <= 2850) {
+            w.postMessage('setoption name UCI_LimitStrength value true');
+            w.postMessage(`setoption name UCI_Elo value ${clampedElo}`);
+          } else {
+            w.postMessage('setoption name UCI_LimitStrength value false');
+          }
+          w.postMessage(`position fen ${fen}`);
+          w.postMessage(`go depth ${depth} movetime ${timeLimitMs}`);
+        } catch {
+          done(null);
+        }
+      });
+    };
+    const next = this.queue.then(runTask, runTask);
+    this.queue = next.catch(() => {});
+    return next;
+  }
 }
 
 export const stockfishService = new StockfishService();

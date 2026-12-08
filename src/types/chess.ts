@@ -149,9 +149,14 @@ export interface UserProfile {
   losses: number;
   draws: number;
   ratedGames: number;
+  coins?: number;
+  unlockedSkins?: string[];
+  equippedSkin?: string;
   fairPlayAccepted: boolean;
   banned?: boolean;
   muted?: boolean;
+  powersSuppressed?: boolean;
+  godPowerLock?: import('../../shared/roles').PowerLockState;
   createdAt: string;
 }
 
@@ -175,6 +180,20 @@ export interface StaffRoomSummary {
   status: 'waiting' | 'playing' | 'ended';
   rated: boolean;
   plies: number;
+  players: {
+    w: OnlinePlayerSummary | null;
+    b: OnlinePlayerSummary | null;
+  };
+}
+
+export interface PublicRoomSummary {
+  code: string;
+  status: 'waiting' | 'playing';
+  rated: boolean;
+  variant: string;
+  variantName: string;
+  timeLabel: string;
+  spectatorCount: number;
   players: {
     w: OnlinePlayerSummary | null;
     b: OnlinePlayerSummary | null;

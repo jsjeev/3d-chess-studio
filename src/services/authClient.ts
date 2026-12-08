@@ -1,4 +1,10 @@
-import { AuthProviders, LeaderboardEntry, RatedMatchRecord, UserProfile } from '../types/chess';
+import {
+  AuthProviders,
+  LeaderboardEntry,
+  PublicRoomSummary,
+  RatedMatchRecord,
+  UserProfile,
+} from '../types/chess';
 
 const TOKEN_KEY = 'grandmaster_3d_chess_auth_token_v1';
 
@@ -130,8 +136,19 @@ export async function submitFairPlayReport(payload: {
 export async function fetchStaffOverview(): Promise<{
   users: UserProfile[];
   reports: import('../types/chess').FairPlayReport[];
+  godPowerLock?: import('../../shared/roles').PowerLockState;
 }> {
   return apiFetch('/api/staff/overview');
+}
+
+export async function setGodPowerLockApi(payload: {
+  disableAllStaffPowers?: boolean;
+  disabledPowerRoles?: import('../../shared/roles').UserRole[];
+}): Promise<{ powerLock: import('../../shared/roles').PowerLockState; user: UserProfile }> {
+  return apiFetch('/api/god/power-lock', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function setUserRoleApi(
@@ -255,4 +272,60 @@ export async function staffTriggerRoomPowerApi(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export async function setUserCoinsApi(
+  userId: string,
+  coins: number
+): Promise<{ user: UserProfile }> {
+  return apiFetch(`/api/staff/users/${encodeURIComponent(userId)}/coins`, {
+    method: 'POST',
+    body: JSON.stringify({ coins }),
+  });
+}
+
+export async function buySkinApi(
+  skinId: string,
+  price: number,
+  isSecret: boolean
+): Promise<{ user: UserProfile; token?: string }> {
+  const res = await apiFetch<{ user: UserProfile; token?: string }>('/api/shop/buy', {
+    method: 'POST',
+    body: JSON.stringify({ skinId, price, isSecret }),
+  });
+  if (res.token) setStoredToken(res.token);
+  return res;
+}
+
+export async function equipSkinApi(
+  skinId: string,
+  isSecret: boolean
+): Promise<{ user: UserProfile; token?: string }> {
+  const res = await apiFetch<{ user: UserProfile; token?: string }>('/api/shop/equip', {
+    method: 'POST',
+    body: JSON.stringify({ skinId, isSecret }),
+  });
+  if (res.token) setStoredToken(res.token);
+  return res;
+}
+
+export async function rewardCoinsApi(amount: number): Promise<{ user: UserProfile } | null> {
+  if (!getStoredToken()) return null;
+  try {
+    return await apiFetch<{ user: UserProfile }>('/api/shop/reward', {
+      method: 'POST',
+      body: JSON.stringify({ amount }),
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchPublicRoomsApi(): Promise<PublicRoomSummary[]> {
+  try {
+    const res = await apiFetch<{ rooms: PublicRoomSummary[] }>('/api/rooms/public');
+    return Array.isArray(res.rooms) ? res.rooms : [];
+  } catch {
+    return [];
+  }
 }

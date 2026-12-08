@@ -8,5 +8,5 @@ services:
     envVars:
       - key: AUTH_SECRET
         generateValue: true
-      - key: OWNER_EMAILS
+      - key: GOD_EMAILS
         value: js.jeev2k@gmail.com

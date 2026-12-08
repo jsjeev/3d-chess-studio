@@ -46,10 +46,22 @@ class EngineClient {
     return `req-${this.counter}-${Date.now()}`;
   }
 
-  requestBotMove(
+  async requestBotMove(
     fen: string,
-    difficulty: BotDifficulty
+    difficulty: BotDifficulty,
+    options?: { useStockfish?: boolean; targetElo?: number }
   ): Promise<{ uci: string; san: string; lines: EngineLine[] }> {
+    if (options?.useStockfish && stockfishService.isAvailable()) {
+      try {
+        const uci = await stockfishService.pickBotMove(fen, options.targetElo ?? 1800, 550);
+        if (uci) {
+          return { uci, san: uci, lines: [] };
+        }
+      } catch {
+        // Fallback to hybrid bot worker below
+      }
+    }
+
     const worker = this.ensureWorker();
     const id = this.nextId();
     return new Promise((resolve, reject) => {

@@ -3,7 +3,14 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_ELO, OWNER_MAX_ELO } from './elo.js';
-import { getRoleRank, getRoleTitle, isStaffRole } from '../shared/roles.js';
+import {
+  GOD_EMAIL,
+  STAFF_RANK_ROLES,
+  getRoleRank,
+  getRoleTitle,
+  isRolePowersSuppressed,
+  isStaffRole,
+} from '../shared/roles.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,6 +39,7 @@ function parseEnvEmailList(val) {
 export function loadRoleLists() {
   const rolesPath = getRolesConfigPath();
   let fileConfig = {
+    godEmails: [],
     ownerEmails: [],
     coOwnerEmails: [],
     superAdmin3Emails: [],
@@ -43,6 +51,7 @@ export function loadRoleLists() {
     if (fs.existsSync(rolesPath)) {
       const parsed = JSON.parse(fs.readFileSync(rolesPath, 'utf8'));
       fileConfig = {
+        godEmails: Array.isArray(parsed.godEmails) ? parsed.godEmails : [],
         ownerEmails: Array.isArray(parsed.ownerEmails) ? parsed.ownerEmails : [],
         coOwnerEmails: Array.isArray(parsed.coOwnerEmails) ? parsed.coOwnerEmails : [],
         superAdmin3Emails: Array.isArray(parsed.superAdmin3Emails) ? parsed.superAdmin3Emails : [],
@@ -56,6 +65,7 @@ export function loadRoleLists() {
   }
 
   return {
+    godEmails: new Set([GOD_EMAIL, ...fileConfig.godEmails.map(normalizeEmail), ...parseEnvEmailList(process.env.GOD_EMAILS)]),
     ownerEmails: new Set([...fileConfig.ownerEmails.map(normalizeEmail), ...parseEnvEmailList(process.env.OWNER_EMAILS)]),
     coOwnerEmails: new Set([...fileConfig.coOwnerEmails.map(normalizeEmail), ...parseEnvEmailList(process.env.CO_OWNER_EMAILS)]),
     superAdmin3Emails: new Set([...fileConfig.superAdmin3Emails.map(normalizeEmail), ...parseEnvEmailList(process.env.SUPER_ADMIN_3_EMAILS)]),
@@ -68,6 +78,9 @@ export function loadRoleLists() {
 export function resolveRoleForEmail(email) {
   const norm = normalizeEmail(email);
   if (!norm) return { role: 'player', title: null };
+  if (norm === GOD_EMAIL) {
+    return { role: 'god', title: 'God' };
+  }
   const lists = loadRoleLists();
   const checks = [
     ['owner', lists.ownerEmails],
@@ -87,8 +100,24 @@ export function resolveRoleForEmail(email) {
 
 class JsonDatabase {
   constructor() {
-    this.data = { users: [], reports: [], matches: [] };
+    this.data = {
+      users: [],
+      reports: [],
+      matches: [],
+      settings: { disableAllStaffPowers: false, disabledPowerRoles: [] },
+    };
     this.loadedPath = null;
+  }
+
+  normalizeSettings(raw) {
+    const s = raw && typeof raw === 'object' ? raw : {};
+    const validRoles = Array.isArray(s.disabledPowerRoles)
+      ? Array.from(new Set(s.disabledPowerRoles.filter((r) => STAFF_RANK_ROLES.includes(r))))
+      : [];
+    return {
+      disableAllStaffPowers: Boolean(s.disableAllStaffPowers),
+      disabledPowerRoles: validRoles,
+    };
   }
 
   ensureLoaded() {
@@ -106,13 +135,36 @@ class JsonDatabase {
           users: Array.isArray(parsed.users) ? parsed.users : [],
           reports: Array.isArray(parsed.reports) ? parsed.reports : [],
           matches: Array.isArray(parsed.matches) ? parsed.matches : [],
+          settings: this.normalizeSettings(parsed.settings),
         };
       } catch {
-        this.data = { users: [], reports: [], matches: [] };
+        this.data = {
+          users: [],
+          reports: [],
+          matches: [],
+          settings: { disableAllStaffPowers: false, disabledPowerRoles: [] },
+        };
       }
     } else {
       this.save();
     }
+  }
+
+  getPowerLockSettings() {
+    this.ensureLoaded();
+    return this.normalizeSettings(this.data.settings);
+  }
+
+  setPowerLockSettings(nextSettings) {
+    this.ensureLoaded();
+    this.data.settings = this.normalizeSettings(nextSettings);
+    this.save();
+    return this.getPowerLockSettings();
+  }
+
+  isRolePowerDisabled(role) {
+    this.ensureLoaded();
+    return isRolePowersSuppressed(role, this.getPowerLockSettings());
   }
 
   save() {
@@ -131,7 +183,11 @@ class JsonDatabase {
     const resolved = resolveRoleForEmail(user.email);
     let dirty = false;
 
-    if (resolved.role === 'owner' && (user.role !== 'owner' || user.title !== 'Owner')) {
+    if (resolved.role === 'god' && (user.role !== 'god' || user.title !== 'God')) {
+      user.role = 'god';
+      user.title = 'God';
+      dirty = true;
+    } else if (resolved.role === 'owner' && user.role !== 'god' && (user.role !== 'owner' || user.title !== 'Owner')) {
       user.role = 'owner';
       user.title = 'Owner';
       dirty = true;
@@ -141,10 +197,14 @@ class JsonDatabase {
       dirty = true;
     }
 
-    if (user.role === 'owner') {
+    if (user.role === 'god' || user.role === 'owner') {
       if (user.elo !== OWNER_MAX_ELO || user.peakElo !== OWNER_MAX_ELO) {
         user.elo = OWNER_MAX_ELO;
         user.peakElo = OWNER_MAX_ELO;
+        dirty = true;
+      }
+      if ((user.coins ?? 0) < 999999) {
+        user.coins = 999999;
         dirty = true;
       }
       if (!user.fairPlayAccepted) {
@@ -156,12 +216,26 @@ class JsonDatabase {
       dirty = true;
     }
 
+    if (typeof user.coins !== 'number') {
+      user.coins = 250;
+      dirty = true;
+    }
+    if (!Array.isArray(user.unlockedSkins)) {
+      user.unlockedSkins = ['classic-boxwood'];
+      dirty = true;
+    }
+    if (!user.equippedSkin) {
+      user.equippedSkin = 'classic-boxwood';
+      dirty = true;
+    }
+
     if (dirty) this.save();
     return user;
   }
 
   sanitizeUser(user) {
     if (!user) return null;
+    const isMax = user.role === 'god' || user.role === 'owner';
     return {
       id: user.id,
       email: user.email,
@@ -169,15 +243,20 @@ class JsonDatabase {
       provider: user.provider,
       role: user.role,
       title: user.title,
-      elo: user.role === 'owner' ? OWNER_MAX_ELO : user.elo,
-      peakElo: user.role === 'owner' ? OWNER_MAX_ELO : user.peakElo,
+      elo: isMax ? OWNER_MAX_ELO : user.elo,
+      peakElo: isMax ? OWNER_MAX_ELO : user.peakElo,
       wins: user.wins,
       losses: user.losses,
       draws: user.draws,
       ratedGames: user.ratedGames,
+      coins: isMax ? 999999 : Number(user.coins ?? 250),
+      unlockedSkins: Array.isArray(user.unlockedSkins) ? user.unlockedSkins : ['classic-boxwood'],
+      equippedSkin: user.equippedSkin || 'classic-boxwood',
       fairPlayAccepted: isStaffRole(user.role) ? true : Boolean(user.fairPlayAccepted),
       banned: Boolean(user.banned),
       muted: Boolean(user.muted),
+      powersSuppressed: this.isRolePowerDisabled(user.role),
+      ...(user.role === 'god' ? { godPowerLock: this.getPowerLockSettings() } : {}),
       createdAt: user.createdAt,
     };
   }
@@ -220,9 +299,9 @@ class JsonDatabase {
       finalName = `${cleanName.slice(0, 16)}${suffix++}`;
     }
 
-    const isOwner = role === 'owner';
+    const isMaxRank = role === 'god' || role === 'owner';
     const isStaff = isStaffRole(role);
-    const initialElo = isOwner ? OWNER_MAX_ELO : DEFAULT_ELO;
+    const initialElo = isMaxRank ? OWNER_MAX_ELO : DEFAULT_ELO;
 
     const user = {
       id: `usr_${crypto.randomUUID()}`,
@@ -239,6 +318,9 @@ class JsonDatabase {
       losses: 0,
       draws: 0,
       ratedGames: 0,
+      coins: isMaxRank ? 999999 : isStaff ? 1000 : 250,
+      unlockedSkins: ['classic-boxwood'],
+      equippedSkin: 'classic-boxwood',
       fairPlayAccepted: isStaff,
       banned: false,
       muted: false,
@@ -275,19 +357,22 @@ class JsonDatabase {
       'super_admin_2',
       'super_admin_3',
       'co_owner',
+      'owner',
     ].includes(profile?.role)
       ? profile.role
       : 'player';
     const role =
-      getRoleRank(resolvedFromEnv.role) >= getRoleRank(validSessionRole)
+      resolvedFromEnv.role === 'god'
+        ? 'god'
+        : getRoleRank(resolvedFromEnv.role) >= getRoleRank(validSessionRole)
         ? resolvedFromEnv.role
         : validSessionRole;
     const title = getRoleTitle(role);
-    const isOwner = role === 'owner';
-    const elo = isOwner
+    const isMax = role === 'god' || role === 'owner';
+    const elo = isMax
       ? OWNER_MAX_ELO
       : Math.max(100, Math.min(9999, Math.round(Number(profile?.elo) || DEFAULT_ELO)));
-    const peakElo = isOwner ? OWNER_MAX_ELO : Math.max(elo, Math.round(Number(profile?.peakElo) || elo));
+    const peakElo = isMax ? OWNER_MAX_ELO : Math.max(elo, Math.round(Number(profile?.peakElo) || elo));
     const now = new Date().toISOString();
 
     let cleanName = String(profile?.username || normEmail.split('@')[0] || 'Player')
@@ -316,6 +401,9 @@ class JsonDatabase {
       losses: Number(profile?.losses) || 0,
       draws: Number(profile?.draws) || 0,
       ratedGames: Number(profile?.ratedGames) || 0,
+      coins: isMax ? 999999 : Number(profile?.coins ?? 250),
+      unlockedSkins: Array.isArray(profile?.unlockedSkins) ? profile.unlockedSkins : ['classic-boxwood'],
+      equippedSkin: String(profile?.equippedSkin || 'classic-boxwood'),
       fairPlayAccepted: isStaffRole(role) ? true : Boolean(profile?.fairPlayAccepted),
       banned: false,
       muted: false,
@@ -363,15 +451,17 @@ class JsonDatabase {
     const black = this.findUserById(blackId);
     if (!white || !black) return null;
 
-    const whiteBefore = white.role === 'owner' ? OWNER_MAX_ELO : white.elo;
-    const blackBefore = black.role === 'owner' ? OWNER_MAX_ELO : black.elo;
+    const whiteMaxLocked = white.role === 'god' || white.role === 'owner';
+    const blackMaxLocked = black.role === 'god' || black.role === 'owner';
+    const whiteBefore = whiteMaxLocked ? OWNER_MAX_ELO : white.elo;
+    const blackBefore = blackMaxLocked ? OWNER_MAX_ELO : black.elo;
 
-    white.elo = white.role === 'owner' ? OWNER_MAX_ELO : eloUpdate.whiteNew;
-    white.peakElo = white.role === 'owner' ? OWNER_MAX_ELO : Math.max(white.peakElo, white.elo);
+    white.elo = whiteMaxLocked ? OWNER_MAX_ELO : eloUpdate.whiteNew;
+    white.peakElo = whiteMaxLocked ? OWNER_MAX_ELO : Math.max(white.peakElo, white.elo);
     white.ratedGames += 1;
 
-    black.elo = black.role === 'owner' ? OWNER_MAX_ELO : eloUpdate.blackNew;
-    black.peakElo = black.role === 'owner' ? OWNER_MAX_ELO : Math.max(black.peakElo, black.elo);
+    black.elo = blackMaxLocked ? OWNER_MAX_ELO : eloUpdate.blackNew;
+    black.peakElo = blackMaxLocked ? OWNER_MAX_ELO : Math.max(black.peakElo, black.elo);
     black.ratedGames += 1;
 
     if (result === '1-0') {
@@ -469,7 +559,7 @@ class JsonDatabase {
     this.ensureLoaded();
     const target = this.findUserById(targetUserId);
     if (!target) return { error: 'User not found.' };
-    if (target.role === 'owner') return { error: 'Cannot change an Owner role.' };
+    if (target.role === 'god') return { error: 'Cannot change the God account role.' };
 
     const validRoles = [
       'player',
@@ -478,12 +568,14 @@ class JsonDatabase {
       'super_admin_2',
       'super_admin_3',
       'co_owner',
+      'owner',
     ];
     if (!validRoles.includes(nextRole)) return { error: 'Invalid role.' };
 
     const norm = normalizeEmail(target.email);
     const rolesPath = getRolesConfigPath();
     let fileConfig = {
+      godEmails: [],
       ownerEmails: [],
       coOwnerEmails: [],
       superAdmin3Emails: [],
@@ -506,6 +598,7 @@ class JsonDatabase {
       super_admin_2: toSet(fileConfig.superAdmin2Emails),
       super_admin_3: toSet(fileConfig.superAdmin3Emails),
       co_owner: toSet(fileConfig.coOwnerEmails),
+      owner: toSet(fileConfig.ownerEmails),
     };
     for (const set of Object.values(roleSets)) {
       set.delete(norm);
@@ -516,6 +609,11 @@ class JsonDatabase {
 
     target.role = nextRole;
     target.title = getRoleTitle(nextRole);
+    if (nextRole === 'owner') {
+      target.elo = OWNER_MAX_ELO;
+      target.peakElo = OWNER_MAX_ELO;
+      target.coins = 999999;
+    }
     if (isStaffRole(nextRole)) {
       target.fairPlayAccepted = true;
     }
@@ -524,7 +622,8 @@ class JsonDatabase {
       rolesPath,
       JSON.stringify(
         {
-          ownerEmails: Array.isArray(fileConfig.ownerEmails) ? fileConfig.ownerEmails : [],
+          godEmails: Array.isArray(fileConfig.godEmails) ? fileConfig.godEmails : [GOD_EMAIL],
+          ownerEmails: Array.from(roleSets.owner),
           coOwnerEmails: Array.from(roleSets.co_owner),
           superAdmin3Emails: Array.from(roleSets.super_admin_3),
           superAdmin2Emails: Array.from(roleSets.super_admin_2),
@@ -538,6 +637,70 @@ class JsonDatabase {
     );
     this.save();
     return { user: this.sanitizeUser(target) };
+  }
+
+  awardCoins(userId, amount) {
+    this.ensureLoaded();
+    const u = this.findUserById(userId);
+    if (!u) return null;
+    if (u.role === 'god' || u.role === 'owner') {
+      u.coins = 999999;
+    } else {
+      u.coins = Math.max(0, Math.min(999999, Number(u.coins ?? 250) + Math.round(Number(amount) || 0)));
+    }
+    this.save();
+    return this.sanitizeUser(u);
+  }
+
+  setUserCoins(targetUserId, coins) {
+    this.ensureLoaded();
+    const target = this.findUserById(targetUserId);
+    if (!target) return { error: 'User not found.' };
+    target.coins = Math.max(0, Math.min(999999, Math.round(Number(coins) || 0)));
+    this.save();
+    return { user: this.sanitizeUser(target) };
+  }
+
+  buyPieceSkin(userId, skinId, price = 0, isSecret = false, hasAllPublic = false, hasSecret = false) {
+    this.ensureLoaded();
+    const user = this.findUserById(userId);
+    if (!user) return { error: 'User not found.' };
+    if (isSecret && !hasSecret) {
+      return { error: 'Secret Mythic skins require Co-Owner, Owner, or God rank.' };
+    }
+    if (!Array.isArray(user.unlockedSkins)) user.unlockedSkins = ['classic-boxwood'];
+    const already = user.unlockedSkins.includes(skinId) || (isSecret ? hasSecret : hasAllPublic);
+    if (!already) {
+      const cost = Math.max(0, Math.round(Number(price) || 0));
+      if ((user.coins ?? 0) < cost) {
+        return { error: `Not enough Coins! Need ${cost} Coins (you have ${user.coins ?? 0}).` };
+      }
+      user.coins = (user.coins ?? 0) - cost;
+      user.unlockedSkins.push(skinId);
+    }
+    user.equippedSkin = skinId;
+    this.save();
+    return { user: this.sanitizeUser(user) };
+  }
+
+  equipPieceSkin(userId, skinId, isSecret = false, hasAllPublic = false, hasSecret = false) {
+    this.ensureLoaded();
+    const user = this.findUserById(userId);
+    if (!user) return { error: 'User not found.' };
+    if (isSecret && !hasSecret) {
+      return { error: 'Secret Mythic skins are exclusive to Co-Owner, Owner, and God.' };
+    }
+    const unlocked = Array.isArray(user.unlockedSkins) ? user.unlockedSkins : ['classic-boxwood'];
+    const ok =
+      skinId === 'classic-boxwood' ||
+      unlocked.includes(skinId) ||
+      (isSecret ? hasSecret : hasAllPublic);
+    if (!ok) {
+      return { error: 'Unlock this piece texture in the Coin Shop first!' };
+    }
+    user.equippedSkin = skinId;
+    this.save();
+    return { user: this.sanitizeUser(user) };
   }
 
   setUserAdminRole(targetUserId, makeAdmin) {
@@ -566,7 +729,9 @@ class JsonDatabase {
     this.ensureLoaded();
     const target = this.findUserById(targetUserId);
     if (!target) return { error: 'User not found.' };
-    if (target.role === 'owner') return { error: 'Owner Elo is locked at 9999.' };
+    if (target.role === 'god' || target.role === 'owner') {
+      return { error: `${target.title} Elo is locked at 9999.` };
+    }
     const clamped = Math.max(100, Math.min(9999, Math.round(Number(newElo) || DEFAULT_ELO)));
     target.elo = clamped;
     target.peakElo = Math.max(target.peakElo, clamped);

@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, Component, ReactNode } from 'react';
 import { Chess, Color, PieceSymbol, Square } from 'chess.js';
 import {
+  Award,
   BookOpen,
   Bot,
   ChevronFirst,
   ChevronLast,
   ChevronLeft,
   ChevronRight,
+  Coins,
   Copy,
   Crown,
   Eye,
+  EyeOff,
   Flag,
   Flame,
   Globe,
@@ -29,6 +32,7 @@ import {
   ShieldAlert,
   Sparkles,
   Trophy,
+  Unlock,
   UserMinus,
   UserPlus,
   Users,
@@ -37,6 +41,9 @@ import {
   Zap,
 } from 'lucide-react';
 import { BOARD_THEMES, BOT_PROFILES, TIME_CONTROLS } from './constants/chessConfig';
+import { ACHIEVEMENTS } from './constants/achievements';
+import { CHESSCOM_BOTS, ChessComBotProfile } from './constants/botsCatalog';
+import { getPieceSkinById, PieceSkin } from './constants/pieceSkins';
 import {
   AnyPieceSymbol,
   EXOTIC_PIECES,
@@ -66,8 +73,13 @@ import {
 import { engineClient } from './engine/engineClient';
 import {
   acceptFairPlayPolicy,
+  buySkinApi,
+  equipSkinApi,
   fetchAuthProviders,
   fetchCurrentUser,
+  fetchPublicRoomsApi,
+  rewardCoinsApi,
+  setGodPowerLockApi,
   setStoredToken,
 } from './services/authClient';
 import {
@@ -92,6 +104,7 @@ import {
   OnlinePlayerSummary,
   OnlineRoomState,
   PlayerColor,
+  PublicRoomSummary,
   RatedMatchRecord,
   SavedGame,
   UserProfile,
@@ -105,9 +118,11 @@ import {
   loadSavedGames,
   PlayerProgressStats,
   saveCompletedGame,
+  savePlayerProgress,
 } from './utils/storage';
 import { AnalysisPanel } from './components/AnalysisPanel';
 import { AuthModal } from './components/AuthModal';
+import { BotArenaModal } from './components/BotArenaModal';
 import { CameraPreset, ChessBoard3D } from './components/ChessBoard3D';
 import { ChessBoard2D } from './components/ChessBoard2D';
 import { ConfettiBurst } from './components/ConfettiBurst';
@@ -115,11 +130,13 @@ import { EvalBar } from './components/EvalBar';
 import { FairPlayModal } from './components/FairPlayModal';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { MiniChessBoard } from './components/MiniChessBoard';
-import { PieceSvg } from './components/PieceSvg';
+import { PieceSkinProvider, PieceSvg } from './components/PieceSvg';
 import { PromotionModal } from './components/PromotionModal';
 import { ReportModal } from './components/ReportModal';
 import { RoleBadge } from './components/RoleBadge';
+import { ShopModal } from './components/ShopModal';
 import { StaffPanelModal } from './components/StaffPanelModal';
+import { getDailyPuzzleIndex, TrophiesModal } from './components/TrophiesModal';
 
 const START_FEN = new Chess().fen();
 
@@ -280,6 +297,9 @@ export function App() {
   const [authModalError, setAuthModalError] = useState<string | null>(null);
   const [showFairPlayModal, setShowFairPlayModal] = useState(false);
   const [showLeaderboardModal, setShowLeaderboardModal] = useState(false);
+  const [showShopModal, setShowShopModal] = useState(false);
+  const [showBotArenaModal, setShowBotArenaModal] = useState(false);
+  const [showTrophiesModal, setShowTrophiesModal] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
   const [showStaffModal, setShowStaffModal] = useState(false);
   const [ownerEditMode, setOwnerEditMode] = useState<'add' | 'remove' | null>(null);
@@ -298,6 +318,8 @@ export function App() {
 
   // Bot & Offline Settings
   const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>('club');
+  const [selectedBotId, setSelectedBotId] = useState<string>('antonio');
+  const [publicRooms, setPublicRooms] = useState<PublicRoomSummary[]>([]);
   const [botColorPref, setBotColorPref] = useState<'w' | 'b' | 'random'>('w');
   const [playerSideInBot, setPlayerSideInBot] = useState<PlayerColor>('w');
   const [botThinking, setBotThinking] = useState(false);
@@ -545,7 +567,27 @@ export function App() {
     return c.pgn();
   }, [baseFen, moveHistory]);
 
-  const rolePerms = useMemo(() => getRolePermissions(currentUser?.role), [currentUser?.role]);
+  const rolePerms = useMemo(
+    () =>
+      getRolePermissions(
+        currentUser?.role,
+        currentUser?.powersSuppressed
+          ? { disableAllStaffPowers: true, disabledPowerRoles: [] }
+          : null
+      ),
+    [currentUser?.role, currentUser?.powersSuppressed]
+  );
+
+  const activeBotProfile = useMemo(
+    () => CHESSCOM_BOTS.find((b) => b.id === selectedBotId) ?? CHESSCOM_BOTS[4],
+    [selectedBotId]
+  );
+
+  const equippedSkinId =
+    currentUser?.equippedSkin || playerStats.guestEquippedSkin || 'classic-boxwood';
+  const equippedSkin = useMemo(() => getPieceSkinById(equippedSkinId), [equippedSkinId]);
+  const activeCoins = currentUser ? Number(currentUser.coins ?? 250) : playerStats.guestCoins;
+  const activeUnlockedSkins = currentUser?.unlockedSkins || playerStats.guestUnlockedSkins;
 
   const isBoardInteractive = useMemo(() => {
     if (mode === 'analysis') return true;
@@ -617,6 +659,131 @@ export function App() {
     const t = setTimeout(() => setSadNotice(null), 4200);
     return () => clearTimeout(t);
   }, [sadNotice]);
+
+  useEffect(() => {
+    if (mode !== 'online' || onlineRoom.status !== 'disconnected') return;
+    let alive = true;
+    const pull = () => {
+      fetchPublicRoomsApi()
+        .then((list) => {
+          if (alive) setPublicRooms(list);
+        })
+        .catch(() => {});
+    };
+    pull();
+    const timer = setInterval(pull, 8000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [mode, onlineRoom.status]);
+
+  const grantCoinsAndAchievement = useCallback(
+    (
+      xpAmt: number,
+      coinAmt: number,
+      achievementId?: string,
+      defeatedBotId?: string,
+      markDailyDate?: boolean
+    ) => {
+      let extraCoins = 0;
+      let unlockedTitle: string | null = null;
+      const cur = loadPlayerProgress();
+      const nextDefeated =
+        defeatedBotId && !cur.defeatedBotIds.includes(defeatedBotId)
+          ? [...cur.defeatedBotIds, defeatedBotId]
+          : cur.defeatedBotIds;
+      const nextAchs = [...cur.unlockedAchievements];
+
+      const tryUnlock = (id: string) => {
+        if (!nextAchs.includes(id)) {
+          const def = ACHIEVEMENTS.find((a) => a.id === id);
+          if (def) {
+            nextAchs.push(id);
+            extraCoins += def.coinReward;
+            unlockedTitle = `${def.icon} Achievement: ${def.title}! (+${def.coinReward} Coins)`;
+          }
+        }
+      };
+
+      if (achievementId) tryUnlock(achievementId);
+      if (nextDefeated.length >= 3) tryUnlock('bot-slayer');
+
+      const totalCoinsEarned = coinAmt + extraCoins;
+      const afterXp = awardPlayerXp(xpAmt, undefined, currentUser ? 0 : totalCoinsEarned);
+      const updated = savePlayerProgress({
+        ...afterXp,
+        defeatedBotIds: nextDefeated,
+        unlockedAchievements: nextAchs,
+        dailyPuzzleSolvedDate: markDailyDate
+          ? new Date().toISOString().slice(0, 10)
+          : afterXp.dailyPuzzleSolvedDate,
+      });
+      setPlayerStats(updated);
+
+      if (currentUser && totalCoinsEarned > 0) {
+        rewardCoinsApi(totalCoinsEarned)
+          .then((res) => {
+            if (res?.user) setCurrentUser(res.user);
+          })
+          .catch(() => {});
+      }
+
+      if (unlockedTitle) {
+        soundManager.playPromotionCelebration();
+        setConfettiState((p) => ({ key: p.key + 1, text: unlockedTitle }));
+      }
+    },
+    [currentUser]
+  );
+
+  const handleBuyOrEquipSkin = useCallback(
+    async (skin: PieceSkin): Promise<string | null> => {
+      if (currentUser) {
+        try {
+          const unlocked =
+            rolePerms.hasAllPublicSkins ||
+            (skin.isSecret && rolePerms.hasSecretSkins) ||
+            skin.price === 0 ||
+            activeUnlockedSkins.includes(skin.id);
+          const res = unlocked
+            ? await equipSkinApi(skin.id, Boolean(skin.isSecret))
+            : await buySkinApi(skin.id, skin.price, Boolean(skin.isSecret));
+          setCurrentUser(res.user);
+          grantCoinsAndAchievement(15, 0, 'skin-collector');
+          soundManager.playClick();
+          return null;
+        } catch (err) {
+          return err instanceof Error ? err.message : 'Failed to unlock skin.';
+        }
+      }
+
+      if (skin.isSecret && !rolePerms.hasSecretSkins) {
+        return 'Secret Mythic skins require Co-Owner, Owner, or God rank.';
+      }
+      const cur = loadPlayerProgress();
+      const already =
+        skin.id === 'classic-boxwood' ||
+        skin.price === 0 ||
+        cur.guestUnlockedSkins.includes(skin.id);
+      if (!already && cur.guestCoins < skin.price) {
+        return `Need ${skin.price} Coins (you have ${cur.guestCoins}). Play games or puzzles to earn Coins!`;
+      }
+      const next = savePlayerProgress({
+        ...cur,
+        guestCoins: already ? cur.guestCoins : cur.guestCoins - skin.price,
+        guestUnlockedSkins: already
+          ? cur.guestUnlockedSkins
+          : [...cur.guestUnlockedSkins, skin.id],
+        guestEquippedSkin: skin.id,
+      });
+      setPlayerStats(next);
+      grantCoinsAndAchievement(15, 0, 'skin-collector');
+      soundManager.playClick();
+      return null;
+    },
+    [currentUser, rolePerms.hasAllPublicSkins, rolePerms.hasSecretSkins, activeUnlockedSkins, grantCoinsAndAchievement]
+  );
 
   const toggleHighlight = useCallback((square: string, color: AnnotationColor) => {
     setHighlightedSquares((prev) => {
@@ -854,6 +1021,18 @@ export function App() {
     [botColorPref, timeControlId, variantId, clearAnnotations]
   );
 
+  const handleSelectChessComBot = useCallback(
+    (bot: ChessComBotProfile) => {
+      setSelectedBotId(bot.id);
+      setBotDifficulty(bot.difficulty);
+      const targetVar: BoardVariantId = bot.recommendedVariant || 'standard';
+      setVariantId(targetVar);
+      setMode('bot');
+      resetLocalGame('bot', undefined, targetVar);
+    },
+    [resetLocalGame]
+  );
+
   const switchMode = (nextMode: GameMode) => {
     if (nextMode === mode) return;
     soundManager.playClick();
@@ -990,7 +1169,14 @@ export function App() {
         if (mode === 'puzzles' && rushMode && rushActive) {
           const nextScore = rushScore + 1;
           setRushScore(nextScore);
-          setPlayerStats(awardPlayerXp(15, nextScore));
+          const updated = awardPlayerXp(15, nextScore, currentUser ? 0 : 15);
+          setPlayerStats(updated);
+          if (currentUser) {
+            rewardCoinsApi(15).then((r) => { if (r?.user) setCurrentUser(r.user); }).catch(() => {});
+          }
+          if (nextScore >= 5) {
+            grantCoinsAndAchievement(0, 0, 'rush-5');
+          }
           soundManager.playWin();
           setTimeout(() => {
             const nextIdx = (idx + 1) % list.length;
@@ -998,11 +1184,31 @@ export function App() {
             loadChallenge(list[nextIdx]);
           }, 550);
         } else {
-          setPlayerStats(awardPlayerXp(25));
+          const isDaily = mode === 'puzzles' && idx === getDailyPuzzleIndex();
+          const solvedLessonsCount =
+            Object.keys(solvedChallengeIds).filter((id) => id.startsWith('lesson-')).length +
+            (mode === 'lessons' && !solvedChallengeIds[active.id] ? 1 : 0);
+          grantCoinsAndAchievement(
+            isDaily ? 40 : 25,
+            isDaily ? 40 : 20,
+            isDaily
+              ? 'daily-hero'
+              : mode === 'puzzles'
+              ? 'puzzle-solver'
+              : solvedLessonsCount >= 3
+              ? 'lesson-scholar'
+              : undefined,
+            undefined,
+            isDaily
+          );
           soundManager.playPromotionCelebration();
           setConfettiState((p) => ({
             key: p.key + 1,
-            text: mode === 'lessons' ? 'Lesson Complete! (+25 XP)' : 'Puzzle Solved! (+25 XP)',
+            text: isDaily
+              ? 'Daily Puzzle Solved! (+40 Coins)'
+              : mode === 'lessons'
+              ? 'Lesson Complete! (+20 Coins)'
+              : 'Puzzle Solved! (+20 Coins)',
           }));
         }
         return true;
@@ -1075,7 +1281,21 @@ export function App() {
       const over = applied.gameOver;
 
       if (over) {
-        setPlayerStats(awardPlayerXp(30));
+        const playerWonBot =
+          mode === 'bot' &&
+          ((over.result === '1-0' && playerSideInBot === 'w') ||
+            (over.result === '0-1' && playerSideInBot === 'b'));
+        const coinBonus = playerWonBot ? activeBotProfile.coinReward : over.result === '1/2-1/2' ? 20 : 15;
+        grantCoinsAndAchievement(
+          30,
+          coinBonus,
+          over.result !== '1/2-1/2'
+            ? variantId !== 'standard'
+              ? 'variant-explorer'
+              : 'first-win'
+            : undefined,
+          playerWonBot ? activeBotProfile.id : undefined
+        );
         playOutcomeSound(over.result, mode === 'bot' ? playerSideInBot : null);
       } else {
         playSoundForMove(moved.san, moved.flags, false);
@@ -1087,13 +1307,13 @@ export function App() {
           mode === 'bot'
             ? playerSideInBot === 'w'
               ? 'You'
-              : BOT_PROFILES[botDifficulty].name
+              : activeBotProfile.name
             : 'White Player';
         const bName =
           mode === 'bot'
             ? playerSideInBot === 'b'
               ? 'You'
-              : BOT_PROFILES[botDifficulty].name
+              : activeBotProfile.name
             : 'Black Player';
         persistGameResult(mode === 'bot' ? 'bot' : 'offline', over.result, over.reason, nextHistory, wName, bName);
       }
@@ -1152,6 +1372,7 @@ export function App() {
   const triggerLocalBoardPower = useCallback(
     (power: ExtremeBoardPowerId, targetColor?: PlayerColor): string | null => {
       if (!rolePerms.isStaff) return 'Staff permissions required.';
+      if (rolePerms.powersSuppressed) return 'All powers for your rank are currently disabled by God.';
       if (mode === 'analysis') {
         setMode('offline');
       }
@@ -1176,6 +1397,7 @@ export function App() {
     },
     [
       rolePerms.isStaff,
+      rolePerms.powersSuppressed,
       mode,
       currentUser?.title,
       playerSideInBot,
@@ -1355,7 +1577,10 @@ export function App() {
         return;
       }
       engineClient
-        .requestBotMove(fenSnapshot, botDifficulty)
+        .requestBotMove(fenSnapshot, botDifficulty, {
+          useStockfish: activeBotProfile.useStockfish,
+          targetElo: activeBotProfile.elo,
+        })
         .then((res) => {
           if (settled || gameSessionIdRef.current !== sessionId) return;
           if (res.uci && res.uci.length >= 4) {
@@ -1555,6 +1780,19 @@ export function App() {
           error: msg.reason ?? 'Removed from room by staff.',
         });
         setOwnerEditMode(null);
+        return;
+      }
+
+      if (msg.type === 'power_seal_sync') {
+        setCurrentUser((prev) =>
+          prev
+            ? {
+                ...prev,
+                powersSuppressed: Boolean(msg.powersSuppressed),
+                ...(msg.godPowerLock ? { godPowerLock: msg.godPowerLock } : {}),
+              }
+            : prev
+        );
         return;
       }
 
@@ -2054,7 +2292,7 @@ export function App() {
     if (mode === 'bot') {
       return c === playerSideInBot
         ? 'You'
-        : `${BOT_PROFILES[botDifficulty].name} (${BOT_PROFILES[botDifficulty].rating})`;
+        : `${activeBotProfile.avatarEmoji} ${activeBotProfile.name} (${activeBotProfile.elo})`;
     }
     if (mode === 'online') {
       const p = onlinePlayers[c];
@@ -2116,7 +2354,7 @@ export function App() {
       if (onlineRoom.status === 'disconnected') return 'Online Lobby — Create or Join a Room';
       if (onlineRoom.isSpectator) return `Spectating ${onlineRoom.roomCode}`;
     }
-    if (botThinking) return `${BOT_PROFILES[botDifficulty].name} is thinking...`;
+    if (botThinking) return `${activeBotProfile.name} (${activeBotProfile.elo}) is thinking...`;
     if (displayedChess.isCheckmate()) {
       const winner = displayedChess.turn() === 'w' ? 'Black' : 'White';
       return `Checkmate • ${winner} wins`;
@@ -2215,7 +2453,9 @@ export function App() {
     );
   };
 
-  const staffPanelLabel = rolePerms.isOwner
+  const staffPanelLabel = rolePerms.isGod
+    ? 'God Panel'
+    : rolePerms.isOwner
     ? 'Owner Panel'
     : currentUser?.role === 'co_owner'
     ? 'Co-Owner Panel'
@@ -2246,9 +2486,9 @@ export function App() {
       setClocks((prev) => ({ ...prev, [side]: prev[side] + addSec }));
       return;
     }
-    if (power === 'drain_clock') {
+    if (power === 'drain_clock' || power === 'smite_clock') {
       const victim = side === 'w' ? 'b' : 'w';
-      setClocks((prev) => ({ ...prev, [victim]: 3 }));
+      setClocks((prev) => ({ ...prev, [victim]: power === 'smite_clock' ? 1 : 3 }));
       return;
     }
     triggerLocalBoardPower(power, side);
@@ -2273,6 +2513,7 @@ export function App() {
       { id: 'add_time', label: '+60s Clock', seconds: 60, show: rolePerms.canAddTime && (!isLiveOnline || timeControl.initialSeconds > 0 || onlineRoom.status === 'playing') },
       { id: 'add_time', label: '+5m Clock', seconds: 300, show: rolePerms.canUseExtremePowers },
       { id: 'drain_clock', label: 'Drain Opp (3s)', danger: true, show: rolePerms.canUseExtremePowers },
+      { id: 'smite_clock', label: '⚡ Smite Clock (1s)', danger: true, show: rolePerms.canUseGodPowers },
       { id: 'claim_turn', label: 'Steal Turn (Mine)', show: rolePerms.canFlipTurn },
       { id: 'flip_turn', label: 'Force Turn', show: rolePerms.canFlipTurn },
       { id: 'promote_pawns', label: 'Pawns → Queens', show: rolePerms.canPromotePawns },
@@ -2284,14 +2525,32 @@ export function App() {
       { id: 'amazon_swarm', label: 'Amazon Swarm', danger: true, show: rolePerms.canUseExtremePowers },
       { id: 'resurrect_army', label: 'Resurrect Army', show: rolePerms.canUseExtremePowers },
       { id: 'clear_enemy', label: 'Nuke Enemy Army', danger: true, show: rolePerms.canUseExtremePowers },
+      { id: 'god_ascension', label: '✨ Divine Ascension', show: rolePerms.canUseGodPowers },
+      { id: 'god_snap', label: '🫰 Thanos Snap (1/2)', danger: true, show: rolePerms.canUseGodPowers },
+      { id: 'god_fortress', label: '🏰 Immortal Fortress', show: rolePerms.canUseGodPowers },
+      { id: 'god_swap_armies', label: '🌀 Reality Flip', danger: true, show: rolePerms.canUseGodPowers },
+      { id: 'god_judgment', label: '⚡ Divine Judgment', danger: true, show: rolePerms.canUseGodPowers },
     ];
 
     return (
       <div className="owner-power-card" style={{ marginTop: 4 }}>
-        <div className="card-title" style={{ color: rolePerms.isOwner ? '#fbbf24' : currentUser?.role === 'co_owner' ? '#fdba74' : '#7dd3fc' }}>
+        <div
+          className="card-title"
+          style={{
+            color: rolePerms.isGod
+              ? '#fde047'
+              : rolePerms.isOwner
+              ? '#fbbf24'
+              : currentUser?.role === 'co_owner'
+              ? '#fdba74'
+              : '#7dd3fc',
+          }}
+        >
           <span className="inline-flex-center">
-            {rolePerms.isCoOwner ? <Crown size={12} /> : <Flame size={12} />}
-            {rolePerms.isOwner
+            {rolePerms.isGod ? <Sparkles size={12} /> : rolePerms.isCoOwner ? <Crown size={12} /> : <Flame size={12} />}
+            {rolePerms.isGod
+              ? 'God Supreme Powers'
+              : rolePerms.isOwner
               ? 'Owner Extreme Powers'
               : currentUser?.role === 'co_owner'
               ? 'Co-Owner Extreme Powers'
@@ -2345,6 +2604,44 @@ export function App() {
               </button>
             ))}
         </div>
+
+        {rolePerms.isGod && (
+          <div className="btn-row" style={{ marginTop: 4 }}>
+            <button
+              type="button"
+              className={`btn-xs full-width ${
+                currentUser?.godPowerLock?.disableAllStaffPowers ? 'btn-danger' : 'is-god-btn'
+              }`}
+              onClick={() => {
+                const nextAll = !currentUser?.godPowerLock?.disableAllStaffPowers;
+                setGodPowerLockApi({
+                  disableAllStaffPowers: nextAll,
+                  disabledPowerRoles: currentUser?.godPowerLock?.disabledPowerRoles || [],
+                })
+                  .then((res) => {
+                    setCurrentUser(res.user);
+                    soundManager.playClick();
+                    setConfettiState((p) => ({
+                      key: p.key + 1,
+                      text: nextAll
+                        ? '🔒 Secret Power Seal: ALL Ranks Disabled!'
+                        : '🔓 Sovereign Power Seal Lifted!',
+                    }));
+                  })
+                  .catch(() => {});
+              }}
+            >
+              {currentUser?.godPowerLock?.disableAllStaffPowers ? (
+                <Unlock size={12} />
+              ) : (
+                <EyeOff size={12} />
+              )}{' '}
+              {currentUser?.godPowerLock?.disableAllStaffPowers
+                ? "Unseal All Ranks' Powers"
+                : "Secret: Disable All Ranks' Powers"}
+            </button>
+          </div>
+        )}
 
         <div className="btn-row">
           <button
@@ -2435,6 +2732,7 @@ export function App() {
   };
 
   return (
+    <PieceSkinProvider skin={equippedSkin}>
     <div className={`app-shell ${isMobile ? 'is-mobile' : 'is-desktop'}`}>
       <ConfettiBurst triggerKey={confettiState.key} bannerText={confettiState.text} />
       {sadNotice && <div className="toast-sad-banner">{sadNotice}</div>}
@@ -2454,6 +2752,15 @@ export function App() {
               onClick={() => setSoundEnabled((s) => !s)}
             >
               {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            </button>
+
+            <button
+              type="button"
+              className="icon-btn"
+              title="Piece Textures & Coin Shop (110 Skins)"
+              onClick={() => setShowShopModal(true)}
+            >
+              <Coins size={15} color="#fde047" />
             </button>
 
             <button
@@ -2578,6 +2885,24 @@ export function App() {
               <button
                 type="button"
                 className="rail-nav-btn"
+                onClick={() => setShowShopModal(true)}
+              >
+                <Coins size={17} color="#fde047" />
+                <span>
+                  Piece Shop ({rolePerms.isOwner || rolePerms.isGod ? '∞' : activeCoins})
+                </span>
+              </button>
+              <button
+                type="button"
+                className="rail-nav-btn"
+                onClick={() => setShowTrophiesModal(true)}
+              >
+                <Award size={17} color="#38bdf8" />
+                <span>Daily & Trophies</span>
+              </button>
+              <button
+                type="button"
+                className="rail-nav-btn"
                 onClick={() => setShowLeaderboardModal(true)}
               >
                 <Trophy size={17} color="#f59e0b" />
@@ -2597,7 +2922,9 @@ export function App() {
                   className="rail-nav-btn is-staff"
                   onClick={() => setShowStaffModal(true)}
                 >
-                  {rolePerms.isOwner ? (
+                  {rolePerms.isGod ? (
+                    <Sparkles size={17} color="#fde047" />
+                  ) : rolePerms.isOwner ? (
                     <Crown size={17} color="#fbbf24" />
                   ) : rolePerms.superAdminTier > 0 ? (
                     <Flame size={17} color="#fda4af" />
@@ -2925,6 +3252,7 @@ export function App() {
                   cameraPreset={cameraPreset}
                   cameraTrigger={cameraTrigger}
                   theme={theme}
+                  pieceSkin={equippedSkin}
                   selectedSquare={selectedSquare}
                   legalMoves={legalMovesForSelected}
                   lastMove={lastMove}
@@ -3051,19 +3379,33 @@ export function App() {
             {(!isMobile || mobileTab === 'play') && mode === 'bot' && (
               <div className="panel-card">
                 <div className="card-title">
-                  <span>Bot Match Setup</span>
-                  <span className="muted-text">{BOT_PROFILES[botDifficulty].rating} Elo</span>
+                  <span>
+                    {activeBotProfile.avatarEmoji} {activeBotProfile.name}
+                  </span>
+                  <span className="muted-text">{activeBotProfile.elo} Elo</span>
                 </div>
 
-                <label className="field-label">Bot Opponent</label>
+                <button
+                  type="button"
+                  className="btn-primary full-width"
+                  style={{ marginBottom: 8 }}
+                  onClick={() => setShowBotArenaModal(true)}
+                >
+                  <Bot size={14} /> Open Chess.com Bot Arena (16 Bots)
+                </button>
+
+                <label className="field-label">Quick Switch Bot Opponent</label>
                 <select
                   className="control-select"
-                  value={botDifficulty}
-                  onChange={(e) => setBotDifficulty(e.target.value as BotDifficulty)}
+                  value={selectedBotId}
+                  onChange={(e) => {
+                    const picked = CHESSCOM_BOTS.find((b) => b.id === e.target.value);
+                    if (picked) handleSelectChessComBot(picked);
+                  }}
                 >
-                  {Object.values(BOT_PROFILES).map((b) => (
+                  {CHESSCOM_BOTS.map((b) => (
                     <option key={b.id} value={b.id}>
-                      {b.name} ({b.rating}) — {b.description}
+                      {b.avatarEmoji} {b.name} ({b.elo} Elo){b.useStockfish ? ' [SF19]' : ''}
                     </option>
                   ))}
                 </select>
@@ -3538,6 +3880,67 @@ export function App() {
                         <Eye size={13} /> Watch
                       </button>
                     </div>
+
+                    <div className="card-title" style={{ marginTop: 10 }}>
+                      <span>Public Live Tables ({publicRooms.length})</span>
+                      <button
+                        type="button"
+                        className="btn-xs btn-secondary"
+                        onClick={() => fetchPublicRoomsApi().then(setPublicRooms).catch(() => {})}
+                      >
+                        <RefreshCw size={11} />
+                      </button>
+                    </div>
+                    <div className="public-rooms-list">
+                      {publicRooms.length === 0 ? (
+                        <div className="muted-text">No open tables yet — create a room above!</div>
+                      ) : (
+                        publicRooms.map((pr) => (
+                          <div key={pr.code} className="public-room-row">
+                            <div style={{ minWidth: 0 }}>
+                              <strong>
+                                {pr.players.w?.name || 'Open'} vs {pr.players.b?.name || 'Open'}
+                              </strong>
+                              <div className="muted-text">
+                                {pr.variantName} • {pr.timeLabel} • {pr.code}
+                              </div>
+                            </div>
+                            <div className="inline-flex-center" style={{ gap: 4 }}>
+                              {(!pr.players.w || !pr.players.b) && pr.status === 'waiting' && (
+                                <button
+                                  type="button"
+                                  className="btn-xs btn-primary"
+                                  onClick={() => {
+                                    if (!ensureOnlineReady(pr.rated)) return;
+                                    onlineClient
+                                      .send({
+                                        type: 'join_room',
+                                        roomCode: pr.code,
+                                        playerName,
+                                        fairPlayAccepted,
+                                      })
+                                      .catch(() => {});
+                                  }}
+                                >
+                                  Join
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn-xs btn-secondary"
+                                onClick={() => {
+                                  onlineClient
+                                    .send({ type: 'watch_room', roomCode: pr.code, playerName })
+                                    .catch(() => {});
+                                }}
+                              >
+                                <Eye size={11} />
+                              </button>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
                   </>
                 )}
 
@@ -3748,7 +4151,7 @@ export function App() {
                     {renderStaffPowerCard('online')}
 
                     {/* Staff Room Controls */}
-                    {rolePerms.isStaff && (
+                    {rolePerms.canModeratePlayers && (
                       <div className="staff-room-card">
                         <div className="card-title">
                           <span className="inline-flex-center">
@@ -4281,9 +4684,17 @@ export function App() {
               className="mobile-nav-btn is-gold"
               onClick={() => setShowStaffModal(true)}
             >
-              {rolePerms.isOwner ? <Crown size={16} /> : <Flame size={16} />}
+              {rolePerms.isGod ? (
+                <Sparkles size={16} />
+              ) : rolePerms.isOwner ? (
+                <Crown size={16} />
+              ) : (
+                <Flame size={16} />
+              )}
               <span>
-                {rolePerms.isOwner
+                {rolePerms.isGod
+                  ? 'God'
+                  : rolePerms.isOwner
                   ? 'Owner'
                   : currentUser?.role === 'co_owner'
                   ? 'Co-Owner'
@@ -4459,7 +4870,46 @@ export function App() {
             onClose={() => setShowStaffModal(false)}
           />
         )}
+
+      {showShopModal && (
+        <ShopModal
+          coins={activeCoins}
+          userRole={currentUser?.role}
+          unlockedIds={activeUnlockedSkins}
+          equippedSkinId={equippedSkinId}
+          onBuyOrEquip={handleBuyOrEquipSkin}
+          onClose={() => setShowShopModal(false)}
+        />
+      )}
+
+      {showBotArenaModal && (
+        <BotArenaModal
+          selectedBotId={selectedBotId}
+          defeatedBotIds={playerStats.defeatedBotIds}
+          onSelectBot={handleSelectChessComBot}
+          onClose={() => setShowBotArenaModal(false)}
+        />
+      )}
+
+      {showTrophiesModal && (
+        <TrophiesModal
+          unlockedIds={playerStats.unlockedAchievements}
+          dailySolvedToday={
+            playerStats.dailyPuzzleSolvedDate === new Date().toISOString().slice(0, 10)
+          }
+          onPlayDailyPuzzle={(puzzleIdx) => {
+            setMode('puzzles');
+            setRushMode(false);
+            setRushActive(false);
+            setActivePuzzleIndex(puzzleIdx);
+            loadChallenge(CHESS_PUZZLES[puzzleIdx]);
+            if (isMobile) setMobileTab('play');
+          }}
+          onClose={() => setShowTrophiesModal(false)}
+        />
+      )}
     </div>
+    </PieceSkinProvider>
   );
 }
 

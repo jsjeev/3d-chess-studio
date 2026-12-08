@@ -32,7 +32,7 @@ export const FairPlayModal: React.FC<FairPlayModalProps> = ({
         <div className="dialog-header">
           <div className="inline-flex-center">
             <Scale size={17} color="#38bdf8" />
-            <h3 style={{ margin: 0 }}>Online Chess Rules & Fair Play Policy</h3>
+            <h3 style={{ margin: 0 }}>Fair Play Charter & Community Guidelines</h3>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
             <X size={15} />
@@ -41,41 +41,58 @@ export const FairPlayModal: React.FC<FairPlayModalProps> = ({
 
         <div className="rules-list">
           <div className="rule-item">
-            <strong>1. Zero External Assistance (Fair Play)</strong>
+            <strong>1. Zero Live Engine or External Assistance</strong>
             <p>
-              Do not use chess engines, bots, tablebases, evaluation bars, or outside human
-              advice during live online matches. Rated games are monitored and players can
-              submit games for staff review.
+              During live Rated & Casual online games, using Stockfish, solvers, browser extensions,
+              tablebases, or outside coaching is strictly prohibited. You ARE encouraged to use
+              Stockfish 19, Lessons, Puzzles, and AI Review in Practice & Analysis modes!
             </p>
           </div>
           <div className="rule-item">
-            <strong>2. Server-Enforced FIDE Chess Rules</strong>
+            <strong>2. One Fair Account & Anti-Sandbagging</strong>
             <p>
-              All legal moves, castling, en passant, promotion, checkmate, stalemate,
-              threefold repetition, 50-move draw, insufficient material, and clock timeouts
-              are strictly enforced by the server.
+              Do not throw games, artificially lower Elo, win-trade with alternate accounts, or
+              farm Coins/XP via fake disconnects. Rated Elo games require an honest competitive
+              effort from start to finish.
             </p>
           </div>
           <div className="rule-item">
-            <strong>3. Opening Abort & Abandonment Policy</strong>
+            <strong>3. Clock Etiquette, Opening Abort & Disconnect Protection</strong>
             <p>
-              If fewer than 2 plies are played within 45 seconds, the game aborts with zero
-              Elo change. Disconnecting mid-game starts a 45-second reconnect grace timer
-              before forfeiting to your opponent.
+              Never intentionally let long clocks run down when lost (stalling). Games with under
+              2 plies abort automatically after 45s with no Elo change; mid-game disconnects grant a
+              45s reconnection grace period.
             </p>
           </div>
           <div className="rule-item">
-            <strong>4. Sportsmanship & Integrity</strong>
+            <strong>4. Respectful Chat & Positive Sportsmanship</strong>
             <p>
-              No deliberate stalling when lost, no win-trading or sandbagging Elo, and keep
-              in-game chat respectful. Violations can be reported directly from the match panel.
+              Keep room and spectator chat friendly. Slurs, harassment, spamming, or abusive
+              messages result in automatic filtering, chat mutes, or permanent account bans.
+            </p>
+          </div>
+          <div className="rule-item">
+            <strong>5. Automated Server Rules & Staff Review Escalation</strong>
+            <p>
+              All moves, clocks, and variant mechanics (Three-Check, Atomic, Horde, Chess960,
+              Crazyhouse, King of the Hill) are verified server-side. Moderators, Super Admins,
+              Co-Owners, Owners, and God review fair play reports and enforce: Warning → Chat Mute
+              → Elo Adjustment/Reset → Account Ban.
+            </p>
+          </div>
+          <div className="rule-item">
+            <strong>6. Custom Staff & Variant Sandbox Disclosure</strong>
+            <p>
+              When Co-Owners, Owners, or God trigger special Sandbox/Chaos powers in custom rooms,
+              system announcements clearly display the exact staff action badge in chat for
+              transparency.
             </p>
           </div>
         </div>
 
         {alreadyAccepted ? (
           <div className="accepted-pill">
-            <CheckCircle2 size={15} /> You have agreed to the Fair Play & Online Rules.
+            <CheckCircle2 size={15} /> You have agreed to the Fair Play Charter & Online Rules.
           </div>
         ) : (
           <>
@@ -86,7 +103,7 @@ export const FairPlayModal: React.FC<FairPlayModalProps> = ({
                 onChange={(e) => setChecked(e.target.checked)}
               />
               <span>
-                I understand and agree to play fairly without engines or external help.
+                I pledge to play honestly without engines/assistance in live games and follow community rules.
               </span>
             </label>
             <button
@@ -96,7 +113,7 @@ export const FairPlayModal: React.FC<FairPlayModalProps> = ({
               onClick={handleConfirm}
             >
               <ShieldAlert size={14} />{' '}
-              {saving ? 'Saving...' : 'Accept Fair Play Rules & Continue'}
+              {saving ? 'Saving Pledge...' : 'Accept Fair Play Charter & Continue'}
             </button>
           </>
         )}

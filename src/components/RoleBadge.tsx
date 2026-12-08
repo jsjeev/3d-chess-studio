@@ -1,5 +1,5 @@
 import React from 'react';
-import { Crown, Flame, Shield, ShieldAlert, Zap } from 'lucide-react';
+import { Crown, Flame, Shield, ShieldAlert, Sparkles, Zap } from 'lucide-react';
 import { getSuperAdminTier, isStaffRole } from '../../shared/roles';
 
 interface RoleBadgeProps {
@@ -10,16 +10,28 @@ interface RoleBadgeProps {
 export const RoleBadge: React.FC<RoleBadgeProps> = ({ role, title }) => {
   if (!title && !isStaffRole(role)) return null;
 
+  const isGod = role === 'god' || title?.toLowerCase() === 'god';
   const isOwner = role === 'owner' || title?.toLowerCase() === 'owner';
   const isCoOwner = role === 'co_owner' || title?.toLowerCase() === 'co-owner';
   const tier = getSuperAdminTier(role);
   const label =
     title ||
-    (isOwner ? 'Owner' : isCoOwner ? 'Co-Owner' : tier ? `Super Admin T${tier}` : 'Admin');
+    (isGod
+      ? 'God'
+      : isOwner
+      ? 'Owner'
+      : isCoOwner
+      ? 'Co-Owner'
+      : tier
+      ? `Super Admin T${tier}`
+      : 'Admin');
 
   let variantClass = 'is-admin';
   let Icon = Shield;
-  if (isOwner) {
+  if (isGod) {
+    variantClass = 'is-god';
+    Icon = Sparkles;
+  } else if (isOwner) {
     variantClass = 'is-owner';
     Icon = Crown;
   } else if (isCoOwner) {

@@ -1,3 +1,5 @@
+export const GOD_EMAIL = 'js.jeev2k@gmail.com';
+
 export const ROLE_RANK = {
   player: 0,
   admin: 1,
@@ -6,6 +8,7 @@ export const ROLE_RANK = {
   super_admin_3: 4,
   co_owner: 5,
   owner: 6,
+  god: 7,
 };
 
 export const ROLE_TITLES = {
@@ -16,6 +19,7 @@ export const ROLE_TITLES = {
   super_admin_3: 'Super Admin T3',
   co_owner: 'Co-Owner',
   owner: 'Owner',
+  god: 'God',
 };
 
 export const ASSIGNABLE_ROLES = [
@@ -25,6 +29,7 @@ export const ASSIGNABLE_ROLES = [
   'super_admin_2',
   'super_admin_3',
   'co_owner',
+  'owner',
 ];
 
 export function getRoleRank(role) {
@@ -52,14 +57,18 @@ export function getRoleTitle(role) {
 
 export function canModerateTarget(actorRole, targetRole, isSelf = false) {
   if (isSelf) return false;
+  if (targetRole === 'god') return false;
+  if (actorRole === 'god') return true;
   if (targetRole === 'owner') return false;
   if (actorRole === 'owner') return true;
   return getRoleRank(actorRole) > getRoleRank(targetRole);
 }
 
 export function canAssignRole(actorRole, nextRole) {
-  if (nextRole === 'owner') return false;
+  if (nextRole === 'god') return false;
   if (!ASSIGNABLE_ROLES.includes(nextRole)) return false;
+  if (actorRole === 'god') return true;
+  if (nextRole === 'owner') return false;
   if (actorRole === 'owner') return true;
   if (actorRole === 'co_owner') {
     return nextRole !== 'co_owner';
@@ -70,24 +79,50 @@ export function canAssignRole(actorRole, nextRole) {
   return false;
 }
 
-export function getRolePermissions(role) {
+export const STAFF_RANK_ROLES = [
+  'admin',
+  'super_admin_1',
+  'super_admin_2',
+  'super_admin_3',
+  'co_owner',
+  'owner',
+];
+
+export function isRolePowersSuppressed(role, powerLock) {
+  if (!role || role === 'god' || role === 'player') return false;
+  if (!powerLock) return false;
+  if (powerLock.disableAllStaffPowers) return true;
+  if (Array.isArray(powerLock.disabledPowerRoles) && powerLock.disabledPowerRoles.includes(role)) {
+    return true;
+  }
+  return false;
+}
+
+export function getRolePermissions(role, powerLock = null) {
   const rank = getRoleRank(role);
+  const suppressed = isRolePowersSuppressed(role, powerLock);
   return {
     isStaff: rank >= ROLE_RANK.admin,
     isCoOwner: rank >= ROLE_RANK.co_owner,
     isOwner: rank >= ROLE_RANK.owner,
+    isGod: rank >= ROLE_RANK.god,
     superAdminTier: getSuperAdminTier(role),
-    canModeratePlayers: rank >= ROLE_RANK.admin,
-    canAdjustElo: rank >= ROLE_RANK.super_admin_1,
-    canAddTime: rank >= ROLE_RANK.super_admin_1,
-    canSpawnStandardPieces: rank >= ROLE_RANK.super_admin_1,
-    canManageAdmins: rank >= ROLE_RANK.super_admin_2,
-    canSpawnExoticPieces: rank >= ROLE_RANK.super_admin_2,
-    canFlipTurn: rank >= ROLE_RANK.super_admin_2,
-    canEndMatch: rank >= ROLE_RANK.super_admin_3,
-    canPromotePawns: rank >= ROLE_RANK.super_admin_3,
-    canSpawnRoyalEscort: rank >= ROLE_RANK.super_admin_3,
-    canManageSuperAdmins: rank >= ROLE_RANK.co_owner,
-    canUseExtremePowers: rank >= ROLE_RANK.co_owner,
+    powersSuppressed: suppressed,
+    hasAllPublicSkins: rank >= ROLE_RANK.admin,
+    hasSecretSkins: rank >= ROLE_RANK.co_owner,
+    canModeratePlayers: !suppressed && rank >= ROLE_RANK.admin,
+    canAdjustElo: !suppressed && rank >= ROLE_RANK.super_admin_1,
+    canAddTime: !suppressed && rank >= ROLE_RANK.super_admin_1,
+    canSpawnStandardPieces: !suppressed && rank >= ROLE_RANK.super_admin_1,
+    canManageAdmins: !suppressed && rank >= ROLE_RANK.super_admin_2,
+    canSpawnExoticPieces: !suppressed && rank >= ROLE_RANK.super_admin_2,
+    canFlipTurn: !suppressed && rank >= ROLE_RANK.super_admin_2,
+    canEndMatch: !suppressed && rank >= ROLE_RANK.super_admin_3,
+    canPromotePawns: !suppressed && rank >= ROLE_RANK.super_admin_3,
+    canSpawnRoyalEscort: !suppressed && rank >= ROLE_RANK.super_admin_3,
+    canManageSuperAdmins: !suppressed && rank >= ROLE_RANK.co_owner,
+    canUseExtremePowers: !suppressed && rank >= ROLE_RANK.co_owner,
+    canAssignOwner: rank >= ROLE_RANK.god,
+    canUseGodPowers: rank >= ROLE_RANK.god,
   };
 }

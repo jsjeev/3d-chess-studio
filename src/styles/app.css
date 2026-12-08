@@ -1663,6 +1663,13 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.role-badge.is-god {
+  background: linear-gradient(135deg, rgba(253, 224, 71, 0.38), rgba(236, 72, 153, 0.34), rgba(56, 189, 248, 0.34));
+  color: #fef08a;
+  border: 1px solid rgba(253, 224, 71, 0.85);
+  box-shadow: 0 0 12px rgba(250, 204, 21, 0.38);
+}
+
 .role-badge.is-owner {
   background: linear-gradient(135deg, rgba(245, 158, 11, 0.28), rgba(234, 179, 8, 0.2));
   color: #fbbf24;
@@ -2846,6 +2853,295 @@ button:disabled {
   color: #7dd3fc;
   font-size: 10px;
   font-weight: 800;
+}
+
+/* Piece Texture Shop (110 Skins), Coin Pill, God Powers, Chess.com Bot Arena, Daily & Public Rooms */
+.is-god-btn {
+  background: linear-gradient(135deg, #ca8a04, #9333ea);
+  color: #fefce8;
+  border: 1px solid rgba(253, 224, 71, 0.75);
+  font-weight: 800;
+}
+
+.is-god-btn:hover {
+  filter: brightness(1.12);
+}
+
+.god-secret-seal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: linear-gradient(145deg, rgba(88, 28, 135, 0.28), rgba(127, 29, 29, 0.2));
+  border: 1px solid rgba(250, 204, 21, 0.45);
+}
+
+.god-secret-seal-card.is-sealed {
+  background: linear-gradient(145deg, rgba(153, 27, 27, 0.35), rgba(88, 28, 135, 0.32));
+  border-color: rgba(248, 113, 113, 0.75);
+}
+
+.god-seal-role-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.coin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(234, 179, 8, 0.18);
+  border: 1px solid rgba(250, 204, 21, 0.55);
+  color: #fde047;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.shop-perks-banner {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(168, 85, 247, 0.14);
+  border: 1px solid rgba(168, 85, 247, 0.4);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.shop-category-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.shop-category-pills .seg-btn {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  font-size: 11px;
+}
+
+.seg-btn.is-secret-tab {
+  border-color: rgba(250, 204, 21, 0.55);
+  color: #fde047;
+}
+
+.shop-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+  overflow-y: auto;
+  max-height: 52vh;
+  padding-right: 4px;
+}
+
+.shop-skin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.shop-skin-card.is-equipped {
+  border-color: var(--accent);
+  background: rgba(129, 182, 76, 0.14);
+}
+
+.shop-skin-card.is-secret-card {
+  border-color: rgba(250, 204, 21, 0.55);
+  background: linear-gradient(160deg, rgba(234, 179, 8, 0.12), rgba(147, 51, 234, 0.14));
+}
+
+.shop-skin-preview {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.shop-piece-box {
+  width: 38px;
+  height: 38px;
+}
+
+.shop-skin-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11px;
+}
+
+.bot-arena-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 9px;
+  overflow-y: auto;
+  max-height: 58vh;
+  padding-right: 4px;
+}
+
+.bot-profile-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.bot-profile-card.is-selected {
+  border-color: var(--accent);
+  background: rgba(129, 182, 76, 0.12);
+}
+
+.bot-card-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.bot-avatar-badge {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  font-size: 21px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.bot-card-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.bot-name-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.bot-beaten-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 800;
+  color: #86efac;
+}
+
+.bot-elo-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+  flex-wrap: wrap;
+}
+
+.bot-quote {
+  font-size: 11px;
+  font-style: italic;
+  color: var(--text-secondary);
+}
+
+.daily-puzzle-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  flex-wrap: wrap;
+}
+
+.achievements-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+  overflow-y: auto;
+  max-height: 48vh;
+}
+
+.achievement-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  opacity: 0.72;
+}
+
+.achievement-card.is-unlocked {
+  opacity: 1;
+  border-color: rgba(250, 204, 21, 0.6);
+  background: rgba(234, 179, 8, 0.1);
+}
+
+.ach-icon {
+  font-size: 22px;
+  flex-shrink: 0;
+}
+
+.ach-body {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.ach-reward-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.ach-reward-pill.is-done {
+  background: rgba(129, 182, 76, 0.22);
+  border-color: var(--accent);
+  color: #bef264;
+}
+
+.public-rooms-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+
+.public-room-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
 }
 
 @media (max-width: 768px) {

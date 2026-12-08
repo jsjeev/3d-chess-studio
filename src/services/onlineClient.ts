@@ -39,6 +39,8 @@ export interface ServerRoomPayload {
   actorName?: string;
   actorTitle?: string | null;
   actorRole?: string | null;
+  powersSuppressed?: boolean;
+  godPowerLock?: import('../../shared/roles').PowerLockState;
 }
 
 type MessageListener = (msg: ServerRoomPayload) => void;

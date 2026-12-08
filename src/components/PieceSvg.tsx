@@ -1,17 +1,49 @@
-import React from 'react';
+import React, { useContext } from 'react';
 import { Color } from 'chess.js';
 import { AnyPieceSymbol } from '../../shared/fairyPieces';
+import { PieceSkin } from '../constants/pieceSkins';
+
+const PieceSkinContext = React.createContext<PieceSkin | null>(null);
+
+export const PieceSkinProvider: React.FC<{ skin: PieceSkin | null; children: React.ReactNode }> = ({
+  skin,
+  children,
+}) => <PieceSkinContext.Provider value={skin}>{children}</PieceSkinContext.Provider>;
 
 interface PieceSvgProps {
   type: AnyPieceSymbol;
   color: Color;
   className?: string;
+  skinOverride?: PieceSkin | null;
 }
 
-export const PieceSvg: React.FC<PieceSvgProps> = ({ type, color, className = '' }) => {
-  const fill = color === 'w' ? '#f8f4ec' : '#1e222b';
-  const stroke = color === 'w' ? '#27272a' : '#e2e8f0';
-  const detailStroke = color === 'w' ? '#3f3f46' : '#cbd5e1';
+export const PieceSvg: React.FC<PieceSvgProps> = ({
+  type,
+  color,
+  className = '',
+  skinOverride,
+}) => {
+  const ctxSkin = useContext(PieceSkinContext);
+  const skin = skinOverride !== undefined ? skinOverride : ctxSkin;
+  const fill = skin
+    ? color === 'w'
+      ? skin.whiteColor
+      : skin.blackColor
+    : color === 'w'
+    ? '#f8f4ec'
+    : '#1e222b';
+  const stroke = skin
+    ? color === 'w'
+      ? skin.whiteStroke
+      : skin.blackStroke
+    : color === 'w'
+    ? '#27272a'
+    : '#e2e8f0';
+  const detailStroke = skin
+    ? skin.accentColor
+    : color === 'w'
+    ? '#3f3f46'
+    : '#cbd5e1';
 
   return (
     <svg

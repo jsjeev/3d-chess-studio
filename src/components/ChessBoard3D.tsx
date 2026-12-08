@@ -3,7 +3,9 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Color, Square } from 'chess.js';
 import { AnyPieceSymbol, createSafeChess, ExoticPieceMap, isExoticType } from '../../shared/fairyPieces';
+import { PieceSkin } from '../constants/pieceSkins';
 import { getPieceGeometry } from '../three/pieceGeometries';
+import { applySkinToPieceMaterial } from '../three/pieceTextureFactory';
 import { BoardTheme, PlayerColor, AnnotationColor, BoardAnnotationArrow } from '../types/chess';
 import { ANNOTATION_HEX, getAnnotationColorFromEvent } from './ChessBoard2D';
 
@@ -16,6 +18,7 @@ interface ChessBoard3DProps {
   cameraPreset: CameraPreset;
   cameraTrigger: number;
   theme: BoardTheme;
+  pieceSkin?: PieceSkin;
   selectedSquare: Square | null;
   legalMoves: { to: Square; isCapture: boolean }[];
   lastMove: { from: string; to: string } | null;
@@ -74,6 +77,7 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
   cameraPreset,
   cameraTrigger,
   theme,
+  pieceSkin,
   selectedSquare,
   legalMoves,
   lastMove,
@@ -121,6 +125,8 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
     legalIndicatorsGroup: THREE.Group;
     piecesGroup: THREE.Group;
     arrowGroup: THREE.Group;
+    particlesGroup: THREE.Group;
+    particles: { mesh: THREE.Mesh; vel: THREE.Vector3; life: number }[];
     frameMesh: THREE.Mesh;
     coordMeshes: { mesh: THREE.Mesh; label: string }[];
     whiteMat: THREE.MeshStandardMaterial;
@@ -301,9 +307,11 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
     const legalIndicatorsGroup = new THREE.Group();
     const piecesGroup = new THREE.Group();
     const arrowGroup = new THREE.Group();
+    const particlesGroup = new THREE.Group();
     scene.add(legalIndicatorsGroup);
     scene.add(piecesGroup);
     scene.add(arrowGroup);
+    scene.add(particlesGroup);
 
     const whiteMat = new THREE.MeshStandardMaterial({
       color: '#f5ebd8',
@@ -339,6 +347,8 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
       legalIndicatorsGroup,
       piecesGroup,
       arrowGroup,
+      particlesGroup,
+      particles: [],
       frameMesh,
       coordMeshes,
       whiteMat,
@@ -471,6 +481,23 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
         }
       }
 
+      // Update 3D capture sparks & atomic particles
+      for (let i = s.particles.length - 1; i >= 0; i--) {
+        const pt = s.particles[i];
+        pt.life -= dt * 1.9;
+        if (pt.life <= 0) {
+          s.particlesGroup.remove(pt.mesh);
+          pt.mesh.geometry.dispose();
+          (pt.mesh.material as THREE.Material).dispose();
+          s.particles.splice(i, 1);
+        } else {
+          pt.mesh.position.addScaledVector(pt.vel, dt);
+          pt.vel.y -= 9.5 * dt;
+          pt.mesh.scale.setScalar(Math.max(0.1, pt.life));
+          (pt.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, pt.life);
+        }
+      }
+
       s.controls.update();
       s.renderer.render(s.scene, s.camera);
     };
@@ -517,6 +544,16 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
       mat.needsUpdate = true;
     }
   }, [theme]);
+
+  // Update 3D piece texture skins dynamically
+  useEffect(() => {
+    const s = sceneRef.current;
+    if (!s || !pieceSkin) return;
+    applySkinToPieceMaterial(s.whiteMat, pieceSkin, 'w', false);
+    applySkinToPieceMaterial(s.blackMat, pieceSkin, 'b', false);
+    applySkinToPieceMaterial(s.whiteExoticMat, pieceSkin, 'w', true);
+    applySkinToPieceMaterial(s.blackExoticMat, pieceSkin, 'b', true);
+  }, [pieceSkin]);
 
   // Update camera preset / orientation
   useEffect(() => {
@@ -627,9 +664,32 @@ export const ChessBoard3D: React.FC<ChessBoard3DProps> = ({
       }
     }
 
-    // Remove captured / vanished pieces
+    // Remove captured / vanished pieces + spawn 3D spark bursts on capture
+    const didBoardReset = s.prevFen === '' || Math.abs(prevList.length - nextPieces.length) >= 5;
     for (const old of prevList) {
       if (!matchedPrev.has(old)) {
+        if (!didBoardReset && s.particles.length < 70) {
+          const sparkColor = old.color === 'w' ? '#fbbf24' : '#38bdf8';
+          for (let k = 0; k < 8; k++) {
+            const pGeo = new THREE.SphereGeometry(0.065, 6, 6);
+            const pMat = new THREE.MeshBasicMaterial({
+              color: sparkColor,
+              transparent: true,
+              opacity: 1,
+            });
+            const pMesh = new THREE.Mesh(pGeo, pMat);
+            pMesh.position.copy(old.mesh.position).add(new THREE.Vector3(0, 0.35, 0));
+            const angle = (k / 8) * Math.PI * 2 + Math.random() * 0.4;
+            const speed = 1.6 + Math.random() * 2.2;
+            const vel = new THREE.Vector3(
+              Math.cos(angle) * speed,
+              2.2 + Math.random() * 2.4,
+              Math.sin(angle) * speed
+            );
+            s.particlesGroup.add(pMesh);
+            s.particles.push({ mesh: pMesh, vel, life: 0.75 });
+          }
+        }
         s.piecesGroup.remove(old.mesh);
       }
     }

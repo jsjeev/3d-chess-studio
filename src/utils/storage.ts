@@ -40,6 +40,12 @@ export interface PlayerProgressStats {
   streakDays: number;
   lastActiveDate: string;
   puzzleRushBest: number;
+  guestCoins: number;
+  guestUnlockedSkins: string[];
+  guestEquippedSkin: string;
+  defeatedBotIds: string[];
+  unlockedAchievements: string[];
+  dailyPuzzleSolvedDate: string | null;
 }
 
 const PROGRESS_KEY = 'grandmaster_3d_player_progress_v1';
@@ -65,24 +71,57 @@ export function getLevelFromXp(xp: number): { level: number; title: string; prog
 }
 
 export function loadPlayerProgress(): PlayerProgressStats {
+  const defaults: PlayerProgressStats = {
+    xp: 0,
+    streakDays: 1,
+    lastActiveDate: todayIsoDate(),
+    puzzleRushBest: 0,
+    guestCoins: 250,
+    guestUnlockedSkins: ['classic-boxwood'],
+    guestEquippedSkin: 'classic-boxwood',
+    defeatedBotIds: [],
+    unlockedAchievements: [],
+    dailyPuzzleSolvedDate: null,
+  };
   try {
     const raw = localStorage.getItem(PROGRESS_KEY);
-    if (!raw) {
-      return { xp: 0, streakDays: 1, lastActiveDate: todayIsoDate(), puzzleRushBest: 0 };
-    }
+    if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<PlayerProgressStats>;
     return {
       xp: Number(parsed.xp || 0),
       streakDays: Math.max(1, Number(parsed.streakDays || 1)),
       lastActiveDate: String(parsed.lastActiveDate || todayIsoDate()),
       puzzleRushBest: Number(parsed.puzzleRushBest || 0),
+      guestCoins: Number(parsed.guestCoins ?? 250),
+      guestUnlockedSkins: Array.isArray(parsed.guestUnlockedSkins)
+        ? parsed.guestUnlockedSkins
+        : ['classic-boxwood'],
+      guestEquippedSkin: String(parsed.guestEquippedSkin || 'classic-boxwood'),
+      defeatedBotIds: Array.isArray(parsed.defeatedBotIds) ? parsed.defeatedBotIds : [],
+      unlockedAchievements: Array.isArray(parsed.unlockedAchievements)
+        ? parsed.unlockedAchievements
+        : [],
+      dailyPuzzleSolvedDate: parsed.dailyPuzzleSolvedDate || null,
     };
   } catch {
-    return { xp: 0, streakDays: 1, lastActiveDate: todayIsoDate(), puzzleRushBest: 0 };
+    return defaults;
   }
 }
 
-export function awardPlayerXp(amount: number, newRushScore?: number): PlayerProgressStats {
+export function savePlayerProgress(next: PlayerProgressStats): PlayerProgressStats {
+  try {
+    localStorage.setItem(PROGRESS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+  return next;
+}
+
+export function awardPlayerXp(
+  amount: number,
+  newRushScore?: number,
+  coinDelta = 0
+): PlayerProgressStats {
   const prev = loadPlayerProgress();
   const today = todayIsoDate();
   let streakDays = prev.streakDays;
@@ -92,7 +131,8 @@ export function awardPlayerXp(amount: number, newRushScore?: number): PlayerProg
     const diffDays = Math.round((curDate.getTime() - prevDate.getTime()) / (1000 * 60 * 60 * 24));
     streakDays = diffDays === 1 ? prev.streakDays + 1 : 1;
   }
-  const next: PlayerProgressStats = {
+  return savePlayerProgress({
+    ...prev,
     xp: Math.max(0, prev.xp + amount),
     streakDays,
     lastActiveDate: today,
@@ -100,11 +140,6 @@ export function awardPlayerXp(amount: number, newRushScore?: number): PlayerProg
       typeof newRushScore === 'number'
         ? Math.max(prev.puzzleRushBest, newRushScore)
         : prev.puzzleRushBest,
-  };
-  try {
-    localStorage.setItem(PROGRESS_KEY, JSON.stringify(next));
-  } catch {
-    // ignore
-  }
-  return next;
+    guestCoins: Math.max(0, Math.min(999999, prev.guestCoins + coinDelta)),
+  });
 }

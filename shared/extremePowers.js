@@ -339,6 +339,151 @@ export function applyExtremeBoardPower(fen, exoticPieces = {}, options = {}) {
     };
   }
 
+  if (power === 'god_ascension') {
+    const board = chess.board();
+    let count = 0;
+    for (let r = 0; r < 8; r++) {
+      for (let f = 0; f < 8; f++) {
+        const sq = `${FILES[f]}${8 - r}`;
+        const ex = nextExotic[sq];
+        if (ex && ex.color === color && ex.type !== 'm') {
+          nextExotic[sq] = { type: 'm', color };
+          count++;
+        }
+        const p = board[r][f];
+        if (p && p.color === color && p.type !== 'k') {
+          safeRemove(chess, sq);
+          nextExotic[sq] = { type: 'm', color };
+          count++;
+        }
+      }
+    }
+    if (count === 0) {
+      return { error: `All ${sideLabel} pieces have already ascended.` };
+    }
+    return {
+      fen: chess.fen(),
+      exoticPieces: nextExotic,
+      notice: `${actorLabel} invoked Divine Ascension — all ${count} ${sideLabel} pieces became Amazons!`,
+    };
+  }
+
+  if (power === 'god_snap') {
+    const enemy = color === 'w' ? 'b' : 'w';
+    const targets = collectEnemyNonKingTargets(chess, nextExotic, enemy);
+    if (targets.length === 0) {
+      return { error: 'No enemy pieces left to snap.' };
+    }
+    const snapCount = Math.max(1, Math.ceil(targets.length / 2));
+    for (let i = 0; i < snapCount; i++) {
+      const t = targets[i];
+      if (t.isExotic) delete nextExotic[t.sq];
+      else safeRemove(chess, t.sq);
+    }
+    return {
+      fen: chess.fen(),
+      exoticPieces: nextExotic,
+      notice: `${actorLabel} snapped! ${snapCount} ${enemy === 'w' ? 'White' : 'Black'} piece(s) turned to dust!`,
+    };
+  }
+
+  if (power === 'god_fortress') {
+    const homeRank = color === 'w' ? 1 : 8;
+    const shieldRank = color === 'w' ? 2 : 7;
+    let built = 0;
+    for (let f = 0; f < 8; f++) {
+      const sq1 = `${FILES[f]}${homeRank}`;
+      if (isSquareEmpty(chess, nextExotic, sq1)) {
+        safePut(chess, { type: 'r', color }, sq1);
+        built++;
+      }
+      const sq2 = `${FILES[f]}${shieldRank}`;
+      if (isSquareEmpty(chess, nextExotic, sq2)) {
+        nextExotic[sq2] = { type: 'g', color };
+        built++;
+      }
+    }
+    if (built === 0) {
+      return { error: `${sideLabel}'s back ranks have no empty squares for Fortress.` };
+    }
+    return {
+      fen: chess.fen(),
+      exoticPieces: nextExotic,
+      notice: `${actorLabel} raised the Immortal Fortress (${built} Rooks & Royal Guards)!`,
+    };
+  }
+
+  if (power === 'god_swap_armies') {
+    const board = chess.board();
+    let swapped = 0;
+    for (let r = 0; r < 8; r++) {
+      for (let f = 0; f < 8; f++) {
+        const sq = `${FILES[f]}${8 - r}`;
+        const ex = nextExotic[sq];
+        if (ex) {
+          nextExotic[sq] = { type: ex.type, color: ex.color === 'w' ? 'b' : 'w' };
+          swapped++;
+        }
+        const p = board[r][f];
+        if (p && p.type !== 'k') {
+          safeRemove(chess, sq);
+          safePut(chess, { type: p.type, color: p.color === 'w' ? 'b' : 'w' }, sq);
+          swapped++;
+        }
+      }
+    }
+    if (swapped === 0) {
+      return { error: 'No non-King pieces on board to swap.' };
+    }
+    return {
+      fen: chess.fen(),
+      exoticPieces: nextExotic,
+      notice: `${actorLabel} triggered Reality Flip — every army swapped allegiance!`,
+    };
+  }
+
+  if (power === 'god_judgment') {
+    const enemy = color === 'w' ? 'b' : 'w';
+    const enemyKingSq = findKingSquare(chess, enemy);
+    const targets = [];
+    if (enemyKingSq) {
+      const kf = FILES.indexOf(enemyKingSq[0]);
+      const kr = Number(enemyKingSq[1]);
+      for (let dr = -1; dr <= 1; dr++) {
+        for (let df = -1; df <= 1; df++) {
+          if (dr === 0 && df === 0) continue;
+          const nf = kf + df;
+          const nr = kr + dr;
+          if (nf >= 0 && nf < 8 && nr >= 1 && nr <= 8) {
+            targets.push(`${FILES[nf]}${nr}`);
+          }
+        }
+      }
+    }
+    let spawned = 0;
+    for (const sq of targets) {
+      if (spawned >= 2) break;
+      const existingStd = chess.get(sq);
+      const existingEx = nextExotic[sq];
+      if (!existingStd && !existingEx) {
+        nextExotic[sq] = { type: 'm', color };
+        spawned++;
+      } else if (existingStd && existingStd.type !== 'k' && existingStd.color === enemy) {
+        safeRemove(chess, sq);
+        nextExotic[sq] = { type: 'm', color };
+        spawned++;
+      }
+    }
+    if (spawned === 0) {
+      return { error: 'No space around enemy King for Divine Judgment.' };
+    }
+    return {
+      fen: chess.fen(),
+      exoticPieces: nextExotic,
+      notice: `${actorLabel} delivered Divine Judgment — ${spawned} Amazon(s) dropped beside the enemy King!`,
+    };
+  }
+
   return { error: `Unknown power "${power}".` };
 }
 

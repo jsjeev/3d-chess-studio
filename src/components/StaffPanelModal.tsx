@@ -3,7 +3,9 @@ import {
   Ban,
   Crown,
   DoorOpen,
+  EyeOff,
   Flame,
+  Lock,
   Microscope,
   MinusCircle,
   PlusCircle,
@@ -11,6 +13,7 @@ import {
   Shield,
   ShieldAlert,
   Sparkles,
+  Unlock,
   UserMinus,
   UserPlus,
   VolumeX,
@@ -26,6 +29,8 @@ import {
 import { ExtremeBoardPowerId, StaffMatchPowerId } from '../../shared/extremePowers';
 import {
   ASSIGNABLE_ROLES,
+  STAFF_RANK_ROLES,
+  PowerLockState,
   canAssignRole,
   canModerateTarget,
   getRolePermissions,
@@ -40,7 +45,9 @@ import {
   ownerEditRoomBoardApi,
   ownerEndRoomApi,
   resolveReportApi,
+  setGodPowerLockApi,
   setUserBanApi,
+  setUserCoinsApi,
   setUserEloApi,
   setUserMuteApi,
   setUserRoleApi,
@@ -107,7 +114,13 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
   onRoleChangeEffect,
   onClose,
 }) => {
-  const perms = getRolePermissions(currentUser.role);
+  const perms = getRolePermissions(
+    currentUser.role,
+    currentUser.powersSuppressed
+      ? { disableAllStaffPowers: true, disabledPowerRoles: [] }
+      : null
+  );
+  const isGod = perms.isGod;
   const isOwner = perms.isOwner;
   const isCoOwner = currentUser.role === 'co_owner';
   const tier = perms.superAdminTier;
@@ -115,6 +128,9 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [reports, setReports] = useState<FairPlayReport[]>([]);
   const [rooms, setRooms] = useState<StaffRoomSummary[]>([]);
+  const [powerLock, setPowerLock] = useState<PowerLockState>(
+    currentUser.godPowerLock || { disableAllStaffPowers: false, disabledPowerRoles: [] }
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -139,6 +155,9 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
       ]);
       setUsers(overview.users);
       setReports(overview.reports);
+      if (overview.godPowerLock) {
+        setPowerLock(overview.godPowerLock);
+      }
       setRooms(roomRes.rooms);
       if (roomRes.rooms.length > 0 && !selectedRoomCode) {
         const playingRoom = roomRes.rooms.find((r) => r.status === 'playing') || roomRes.rooms[0];
@@ -176,7 +195,9 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
       >
         <div className="dialog-header">
           <div className="inline-flex-center" style={{ gap: 8 }}>
-            {isOwner ? (
+            {isGod ? (
+              <Sparkles size={18} color="#fde047" />
+            ) : isOwner ? (
               <Crown size={18} color="#fbbf24" />
             ) : isCoOwner ? (
               <Crown size={18} color="#fdba74" />
@@ -190,7 +211,9 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
               <Shield size={18} color="#c4b5fd" />
             )}
             <h3 style={{ margin: 0 }}>
-              {isOwner
+              {isGod
+                ? 'God Command Center'
+                : isOwner
                 ? 'Owner Command Center'
                 : isCoOwner
                 ? 'Co-Owner Command Center'
@@ -211,8 +234,10 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
         </div>
 
         <div className="muted-text">
-          {isOwner || isCoOwner
-            ? `${isOwner ? 'Owner' : 'Co-Owner'} Extreme Powers: ${isOwner ? 'Elo 9999 • Assign Co-Owner & T1-T3 • ' : 'Assign Super Admins T1-T3 & Admins • '}Amazon Swarm • Steal Piece • Meteor Strike • Nightrider & Dragon Squads • Steal Turn • Clear Enemy • Resurrect Army • Drain Clock.`
+          {isGod
+            ? 'God Supreme Powers (js.jeev2k@gmail.com Exclusive): Every Owner/Co-Owner/Super Admin power + Assign Owner • Divine Ascension • Thanos Snap • Immortal Fortress • Reality Flip • Divine Judgment • Smite Clock (0:01) • Grant Coins • All 110 Secret Skins FREE.'
+            : isOwner || isCoOwner
+            ? `${isOwner ? 'Owner' : 'Co-Owner'} Extreme Powers: ${isOwner ? 'Elo 9999 • Assign Co-Owner & T1-T3 • ' : 'Assign Super Admins T1-T3 & Admins • '}All 110 Secret Skins FREE • Amazon Swarm • Steal Piece • Meteor Strike • Nightrider & Dragon Squads • Steal Turn • Clear Enemy • Resurrect Army • Drain Clock.`
             : tier === 3
             ? 'Super Admin T3 Powers: Promote Admins • Instant End Match • Pawns to Queens • Royal Escort • Force Turn • Spawn Exotic Pieces • +Time • Adjust Elo & Moderate T1/T2.'
             : tier === 2
@@ -260,6 +285,87 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
 
         {error && <div className="error-text">{error}</div>}
         {notice && <div className="accepted-pill">{notice}</div>}
+        {!isGod && perms.powersSuppressed && (
+          <div className="error-text">
+            <Lock size={13} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+            Powers for your rank are currently disabled.
+          </div>
+        )}
+
+        {isGod && (
+          <div
+            className={`god-secret-seal-card ${
+              powerLock.disableAllStaffPowers || powerLock.disabledPowerRoles.length > 0
+                ? 'is-sealed'
+                : ''
+            }`}
+          >
+            <div className="staff-row-top">
+              <div className="inline-flex-center" style={{ gap: 6 }}>
+                <EyeOff size={14} color="#fde047" />
+                <strong style={{ color: '#fde047', fontSize: 13 }}>
+                  Secret Ability: Power Seal (Disable Other Rankings)
+                </strong>
+              </div>
+              <button
+                type="button"
+                className={`btn-xs ${powerLock.disableAllStaffPowers ? 'btn-danger' : 'is-god-btn'}`}
+                onClick={() =>
+                  handleAction(async () => {
+                    const nextAll = !powerLock.disableAllStaffPowers;
+                    const res = await setGodPowerLockApi({
+                      disableAllStaffPowers: nextAll,
+                      disabledPowerRoles: powerLock.disabledPowerRoles,
+                    });
+                    setPowerLock(res.powerLock);
+                    setNotice(
+                      nextAll
+                        ? 'Secret God Seal ACTIVE: All Admin, Super Admin, Co-Owner & Owner powers disabled!'
+                        : 'Secret God Seal lifted: Non-God rank powers restored.'
+                    );
+                  })
+                }
+              >
+                {powerLock.disableAllStaffPowers ? <Unlock size={12} /> : <Lock size={12} />}{' '}
+                {powerLock.disableAllStaffPowers
+                  ? "Unseal ALL Ranks' Powers"
+                  : "Disable ALL Ranks' Powers (Admin → Owner)"}
+              </button>
+            </div>
+            <div className="god-seal-role-grid">
+              {STAFF_RANK_ROLES.map((r) => {
+                const locked =
+                  powerLock.disableAllStaffPowers || powerLock.disabledPowerRoles.includes(r);
+                return (
+                  <button
+                    key={r}
+                    type="button"
+                    disabled={powerLock.disableAllStaffPowers}
+                    className={`btn-xs ${locked ? 'btn-danger' : 'btn-secondary'}`}
+                    onClick={() =>
+                      handleAction(async () => {
+                        const exists = powerLock.disabledPowerRoles.includes(r);
+                        const nextRoles = exists
+                          ? powerLock.disabledPowerRoles.filter((x) => x !== r)
+                          : [...powerLock.disabledPowerRoles, r];
+                        const res = await setGodPowerLockApi({
+                          disableAllStaffPowers: false,
+                          disabledPowerRoles: nextRoles,
+                        });
+                        setPowerLock(res.powerLock);
+                        setNotice(
+                          `${ROLE_TITLES[r]} powers ${exists ? 'restored' : 'sealed'}.`
+                        );
+                      })
+                    }
+                  >
+                    {locked ? <Lock size={10} /> : <Unlock size={10} />} {ROLE_TITLES[r]}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {loading ? (
           <div className="empty-state">Loading staff data...</div>
@@ -329,10 +435,24 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                                   {ROLE_TITLES[r] || 'Player'}
                                 </option>
                               ))}
-                              {!assignableForActor.includes(u.role as Exclude<UserRole, 'owner'>) && (
+                              {!assignableForActor.includes(u.role as Exclude<UserRole, 'god'>) && (
                                 <option value={u.role}>{ROLE_TITLES[u.role] || u.role}</option>
                               )}
                             </select>
+                          )}
+
+                          {(isGod || (isOwner && perms.canModeratePlayers)) && u.role !== 'god' && u.role !== 'owner' && (
+                            <button
+                              type="button"
+                              className="btn-xs btn-secondary"
+                              onClick={() =>
+                                handleAction(() =>
+                                  setUserCoinsApi(u.id, Number(u.coins ?? 250) + 500)
+                                )
+                              }
+                            >
+                              +500 Coins ({u.coins ?? 250})
+                            </button>
                           )}
 
                           {perms.canAdjustElo && canModerate && (
@@ -365,7 +485,7 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                             </div>
                           )}
 
-                          {canModerate && (
+                          {canModerate && perms.canModeratePlayers && (
                             <>
                               <button
                                 type="button"
@@ -489,7 +609,7 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                       <div className="staff-seats-row">
                         <div className="seat-pill">
                           <span>W: {r.players.w ? r.players.w.name : 'Empty'}</span>
-                          {r.players.w && (
+                          {r.players.w && perms.canModeratePlayers && (
                             <button
                               type="button"
                               className="btn-xs btn-danger"
@@ -503,7 +623,7 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                         </div>
                         <div className="seat-pill">
                           <span>B: {r.players.b ? r.players.b.name : 'Empty'}</span>
-                          {r.players.b && (
+                          {r.players.b && perms.canModeratePlayers && (
                             <button
                               type="button"
                               className="btn-xs btn-danger"
@@ -517,7 +637,7 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                         </div>
                       </div>
 
-                      {(!r.players.w || !r.players.b) && (
+                      {(!r.players.w || !r.players.b) && perms.canModeratePlayers && (
                         <div className="chat-input-row">
                           <input
                             type="text"
@@ -724,6 +844,11 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                             { id: 'amazon_swarm', label: 'Amazon Swarm', show: perms.canUseExtremePowers },
                             { id: 'resurrect_army', label: 'Resurrect Army', show: perms.canUseExtremePowers },
                             { id: 'clear_enemy', label: 'Clear Enemy Pieces', show: perms.canUseExtremePowers },
+                            { id: 'god_ascension', label: '✨ Divine Ascension', show: perms.canUseGodPowers },
+                            { id: 'god_snap', label: '🫰 Thanos Snap (1/2)', show: perms.canUseGodPowers },
+                            { id: 'god_fortress', label: '🏰 Immortal Fortress', show: perms.canUseGodPowers },
+                            { id: 'god_swap_armies', label: '🌀 Reality Flip (Swap)', show: perms.canUseGodPowers },
+                            { id: 'god_judgment', label: '⚡ Divine Judgment', show: perms.canUseGodPowers },
                           ] as { id: ExtremeBoardPowerId; label: string; show: boolean }[]
                         )
                           .filter((p) => p.show)
@@ -732,7 +857,9 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                               key={p.id}
                               type="button"
                               className={`btn-xs ${
-                                p.id === 'clear_enemy' || p.id === 'amazon_swarm'
+                                p.id.startsWith('god_')
+                                  ? 'is-god-btn'
+                                  : p.id === 'clear_enemy' || p.id === 'amazon_swarm'
                                   ? 'btn-danger'
                                   : 'btn-primary'
                               }`}
@@ -783,7 +910,7 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                             <Microscope size={12} /> Analyze PGN
                           </button>
                         )}
-                        {rep.status === 'open' && (
+                        {rep.status === 'open' && perms.canModeratePlayers && (
                           <>
                             <button
                               type="button"
