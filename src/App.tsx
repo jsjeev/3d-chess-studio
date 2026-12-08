@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Copy,
   Crown,
+  Eye,
   Flag,
   Flame,
   Globe,
@@ -40,13 +41,16 @@ import {
   AnyPieceSymbol,
   EXOTIC_PIECES,
   ExoticPieceMap,
-  applyHybridMove,
   createSafeChess,
-  getHybridLegalMoves,
   isExoticType,
   isInCheckHybrid,
 } from '../shared/fairyPieces';
-import { BOARD_VARIANTS, HILL_SQUARES, getVariantConfig } from '../shared/variants';
+import {
+  BOARD_VARIANTS,
+  applyVariantMove,
+  getVariantConfig,
+  getVariantLegalMoves,
+} from '../shared/variants';
 import {
   applyExtremeBoardPower,
   applySingleBoardPieceEdit,
@@ -66,6 +70,11 @@ import {
   fetchCurrentUser,
   setStoredToken,
 } from './services/authClient';
+import {
+  findLatestOpeningInHistory,
+  loadOpeningsBook,
+  OpeningEntry,
+} from './services/openingsService';
 import { onlineClient, ServerRoomPayload } from './services/onlineClient';
 import {
   AnalyzedMove,
@@ -88,7 +97,15 @@ import {
   UserProfile,
 } from './types/chess';
 import { soundManager } from './utils/sound';
-import { deleteSavedGame, loadSavedGames, saveCompletedGame } from './utils/storage';
+import {
+  awardPlayerXp,
+  deleteSavedGame,
+  getLevelFromXp,
+  loadPlayerProgress,
+  loadSavedGames,
+  PlayerProgressStats,
+  saveCompletedGame,
+} from './utils/storage';
 import { AnalysisPanel } from './components/AnalysisPanel';
 import { AuthModal } from './components/AuthModal';
 import { CameraPreset, ChessBoard3D } from './components/ChessBoard3D';
@@ -285,6 +302,15 @@ export function App() {
   const [playerSideInBot, setPlayerSideInBot] = useState<PlayerColor>('w');
   const [botThinking, setBotThinking] = useState(false);
   const [variantId, setVariantId] = useState<BoardVariantId>('standard');
+  const [checkCounts, setCheckCounts] = useState<{ w: number; b: number }>({ w: 0, b: 0 });
+  const [premove, setPremove] = useState<{ from: Square; to: Square } | null>(null);
+  const [playerStats, setPlayerStats] = useState<PlayerProgressStats>(() => loadPlayerProgress());
+  const [openingsLoaded, setOpeningsLoaded] = useState(false);
+  const [rushMode, setRushMode] = useState(false);
+  const [rushActive, setRushActive] = useState(false);
+  const [rushScore, setRushScore] = useState(0);
+  const [rushStrikes, setRushStrikes] = useState(0);
+  const [rushSeconds, setRushSeconds] = useState(180);
   const [timeControlId, setTimeControlId] = useState<string>('rapid-10');
   const [clocks, setClocks] = useState<{ w: number; b: number }>({ w: 600, b: 600 });
   const [autoFlipOffline, setAutoFlipOffline] = useState(false);
@@ -355,6 +381,7 @@ export function App() {
     exotic: {},
   });
   const onlineColorRef = useRef<PlayerColor | null>(null);
+  const premoveRef = useRef<{ from: Square; to: Square } | null>(null);
   const onlineMetaRef = useRef<{
     roomCode: string | null;
     status: OnlineRoomState['status'];
@@ -447,12 +474,22 @@ export function App() {
 
   const legalMovesForSelected = useMemo(() => {
     if (!selectedSquare) return [];
-    const moves = getHybridLegalMoves(displayedFen, displayedExoticPieces, selectedSquare);
+    const moves = getVariantLegalMoves(
+      displayedFen,
+      displayedExoticPieces,
+      selectedSquare,
+      variantId
+    );
     return moves.map((m) => ({
       to: m.to as Square,
       isCapture: Boolean(m.captured || m.flags.includes('e')),
     }));
-  }, [displayedFen, displayedExoticPieces, selectedSquare]);
+  }, [displayedFen, displayedExoticPieces, selectedSquare, variantId]);
+
+  const currentOpening = useMemo<OpeningEntry | null>(() => {
+    if (!openingsLoaded) return null;
+    return findLatestOpeningInHistory([baseFen, ...moveHistory.map((m) => m.fenAfter)]);
+  }, [openingsLoaded, baseFen, moveHistory]);
 
   const materialInfo = useMemo(() => getCapturedAndMaterial(displayedFen), [displayedFen]);
 
@@ -463,21 +500,26 @@ export function App() {
     return analyzedMoves[viewPly - 1];
   }, [mode, showReviewAnnotations, exploreFen, viewPly, analyzedMoves]);
 
-  const effectiveHighlights = useMemo(
-    () =>
-      activeReviewMove?.reviewHighlights
-        ? { ...activeReviewMove.reviewHighlights, ...highlightedSquares }
-        : highlightedSquares,
-    [activeReviewMove, highlightedSquares]
-  );
+  const effectiveHighlights = useMemo(() => {
+    const base = activeReviewMove?.reviewHighlights
+      ? { ...activeReviewMove.reviewHighlights, ...highlightedSquares }
+      : { ...highlightedSquares };
+    if (premove) {
+      base[premove.from] = 'yellow';
+      base[premove.to] = 'red';
+    }
+    return base;
+  }, [activeReviewMove, highlightedSquares, premove]);
 
-  const effectiveArrows = useMemo(
-    () =>
-      activeReviewMove?.reviewArrows
-        ? [...activeReviewMove.reviewArrows, ...drawnArrows]
-        : drawnArrows,
-    [activeReviewMove, drawnArrows]
-  );
+  const effectiveArrows = useMemo(() => {
+    const list = activeReviewMove?.reviewArrows
+      ? [...activeReviewMove.reviewArrows, ...drawnArrows]
+      : [...drawnArrows];
+    if (premove) {
+      list.push({ from: premove.from, to: premove.to, color: 'yellow' });
+    }
+    return list;
+  }, [activeReviewMove, drawnArrows, premove]);
 
   const bestMoveArrow = useMemo(() => {
     if (activeReviewMove?.reviewArrows && activeReviewMove.reviewArrows.length > 0) {
@@ -518,6 +560,7 @@ export function App() {
     if (mode === 'offline') return true;
     if (mode === 'bot') return !botThinking && displayedChess.turn() === playerSideInBot;
     if (mode === 'online') {
+      if (onlineRoom.isSpectator) return false;
       if (
         onlineRoom.status === 'playing' &&
         rolePerms.canSpawnStandardPieces &&
@@ -525,11 +568,7 @@ export function App() {
       ) {
         return true;
       }
-      return (
-        onlineRoom.status === 'playing' &&
-        onlineRoom.playerColor !== null &&
-        displayedChess.turn() === onlineRoom.playerColor
-      );
+      return onlineRoom.status === 'playing' && onlineRoom.playerColor !== null;
     }
     return false;
   }, [
@@ -646,7 +685,33 @@ export function App() {
         }
       })
       .catch(() => {});
+
+    loadOpeningsBook()
+      .then((list) => {
+        if (list.length > 0) setOpeningsLoaded(true);
+      })
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    premoveRef.current = premove;
+  }, [premove]);
+
+  useEffect(() => {
+    if (!rushActive || mode !== 'puzzles') return;
+    const t = setInterval(() => {
+      setRushSeconds((prev) => {
+        if (prev <= 1) {
+          setRushActive(false);
+          soundManager.playGameEnd();
+          setPlayerStats(awardPlayerXp(rushScore * 5, rushScore));
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(t);
+  }, [rushActive, mode, rushScore]);
 
   const persistGameResult = useCallback(
     (
@@ -755,6 +820,8 @@ export function App() {
       baseStateRef.current = { fen: vCfg.fen, exotic: vExotic };
       setBaseFen(vCfg.fen);
       setBaseExoticPieces(vExotic);
+      setCheckCounts({ w: 0, b: 0 });
+      setPremove(null);
       setOwnerEditMode(null);
       setMoveHistory([]);
       setViewPly(0);
@@ -793,6 +860,8 @@ export function App() {
     setSelectedSquare(null);
     setPendingPromotion(null);
     setHintArrow(null);
+    setPremove(null);
+    setRushActive(false);
     clearAnnotations();
 
     if (mode === 'online' && onlineRoom.roomCode) {
@@ -832,6 +901,7 @@ export function App() {
       setExploreFen(null);
       setExploreLastMove(null);
       setGameOver(null);
+      if (isMobile) setMobileTab('moves');
     }
   };
 
@@ -840,7 +910,15 @@ export function App() {
     (from: Square, to: Square, promotion: Exclude<PieceSymbol, 'p' | 'k'> = 'q') => {
       const fenBefore = displayedFen;
       const exoticBefore = displayedExoticPieces;
-      const applied = applyHybridMove(fenBefore, exoticBefore, from, to, promotion);
+      const applied = applyVariantMove(
+        fenBefore,
+        exoticBefore,
+        from,
+        to,
+        promotion,
+        variantId,
+        checkCounts
+      );
       if (!applied) return false;
 
       const moved = applied.move;
@@ -851,7 +929,8 @@ export function App() {
 
       if (mode === 'lessons' || mode === 'puzzles') {
         const list = mode === 'lessons' ? CHESS_LESSONS : CHESS_PUZZLES;
-        const active = list[mode === 'lessons' ? activeLessonIndex : activePuzzleIndex];
+        const idx = mode === 'lessons' ? activeLessonIndex : activePuzzleIndex;
+        const active = list[idx];
         if (!active) return false;
         const matchesMove =
           from === active.solutionFrom &&
@@ -859,6 +938,29 @@ export function App() {
           (!active.promotion || promotion === active.promotion);
         if (!matchesMove) {
           soundManager.playLoss();
+          if (mode === 'puzzles' && rushMode && rushActive) {
+            const nextStrikes = rushStrikes + 1;
+            setRushStrikes(nextStrikes);
+            if (nextStrikes >= 3) {
+              setRushActive(false);
+              setPlayerStats(awardPlayerXp(rushScore * 5, rushScore));
+              setChallengeStatus({
+                state: 'wrong',
+                message: `3 Strikes! Rush finished with score ${rushScore}.`,
+              });
+            } else {
+              setChallengeStatus({
+                state: 'wrong',
+                message: `Strike ${nextStrikes}/3! Advancing to next puzzle...`,
+              });
+              setTimeout(() => {
+                const nextIdx = (idx + 1) % list.length;
+                setActivePuzzleIndex(nextIdx);
+                loadChallenge(list[nextIdx]);
+              }, 650);
+            }
+            return false;
+          }
           setChallengeStatus({
             state: 'wrong',
             message: 'Not the best move — try again or use Hint!',
@@ -885,11 +987,24 @@ export function App() {
         setViewPly(nextHistory.length);
         setSolvedChallengeIds((prev) => ({ ...prev, [active.id]: true }));
         setChallengeStatus({ state: 'solved', message: active.successMessage });
-        soundManager.playPromotionCelebration();
-        setConfettiState((p) => ({
-          key: p.key + 1,
-          text: mode === 'lessons' ? 'Lesson Complete!' : 'Puzzle Solved!',
-        }));
+        if (mode === 'puzzles' && rushMode && rushActive) {
+          const nextScore = rushScore + 1;
+          setRushScore(nextScore);
+          setPlayerStats(awardPlayerXp(15, nextScore));
+          soundManager.playWin();
+          setTimeout(() => {
+            const nextIdx = (idx + 1) % list.length;
+            setActivePuzzleIndex(nextIdx);
+            loadChallenge(list[nextIdx]);
+          }, 550);
+        } else {
+          setPlayerStats(awardPlayerXp(25));
+          soundManager.playPromotionCelebration();
+          setConfettiState((p) => ({
+            key: p.key + 1,
+            text: mode === 'lessons' ? 'Lesson Complete! (+25 XP)' : 'Puzzle Solved! (+25 XP)',
+          }));
+        }
         return true;
       }
 
@@ -956,20 +1071,11 @@ export function App() {
         setCameraTrigger((t) => t + 1);
       }
 
-      let over = applied.gameOver;
-      if (
-        !over &&
-        variantId === 'king_of_the_hill' &&
-        moved.piece === 'k' &&
-        HILL_SQUARES.has(moved.to)
-      ) {
-        over = {
-          result: moved.color === 'w' ? '1-0' : '0-1',
-          reason: `King of the Hill (${moved.to.toUpperCase()})`,
-        };
-      }
+      setCheckCounts(applied.checkCounts);
+      const over = applied.gameOver;
 
       if (over) {
+        setPlayerStats(awardPlayerXp(30));
         playOutcomeSound(over.result, mode === 'bot' ? playerSideInBot : null);
       } else {
         playSoundForMove(moved.san, moved.flags, false);
@@ -1008,6 +1114,12 @@ export function App() {
       autoFlipOffline,
       playerSideInBot,
       botDifficulty,
+      checkCounts,
+      rushMode,
+      rushActive,
+      rushScore,
+      rushStrikes,
+      loadChallenge,
       playOutcomeSound,
       playSoundForMove,
       persistGameResult,
@@ -1117,6 +1229,33 @@ export function App() {
         }
       }
 
+      // Handle Online Premove queuing when waiting on opponent
+      if (
+        mode === 'online' &&
+        onlineRoom.status === 'playing' &&
+        !onlineRoom.isSpectator &&
+        onlineRoom.playerColor &&
+        displayedChess.turn() !== onlineRoom.playerColor
+      ) {
+        const exoticAtSq = displayedExoticPieces[square];
+        const stdAtSq = displayedChess.get(square);
+        const ownerColor = exoticAtSq?.color ?? stdAtSq?.color;
+        if (selectedSquare && selectedSquare !== square && ownerColor !== onlineRoom.playerColor) {
+          setPremove({ from: selectedSquare, to: square });
+          setSelectedSquare(null);
+          soundManager.playClick();
+          return;
+        }
+        if (ownerColor === onlineRoom.playerColor) {
+          soundManager.playClick();
+          setSelectedSquare(selectedSquare === square ? null : square);
+        } else {
+          setSelectedSquare(null);
+          setPremove(null);
+        }
+        return;
+      }
+
       if (selectedSquare) {
         if (selectedSquare === square) {
           setSelectedSquare(null);
@@ -1151,6 +1290,9 @@ export function App() {
     [
       isBoardInteractive,
       mode,
+      onlineRoom.status,
+      onlineRoom.isSpectator,
+      onlineRoom.playerColor,
       currentUser?.role,
       ownerEditMode,
       ownerMultiPlace,
@@ -1182,7 +1324,7 @@ export function App() {
       if (settled || gameSessionIdRef.current !== sessionId) return;
       settled = true;
       setBotThinking(false);
-      const legal = getHybridLegalMoves(fenSnapshot, exoticSnapshot);
+      const legal = getVariantLegalMoves(fenSnapshot, exoticSnapshot, null, variantId);
       if (legal.length === 0) {
         const turn = fenSnapshot.split(' ')[1] === 'b' ? 'b' : 'w';
         const inCheck = isInCheckHybrid(fenSnapshot, exoticSnapshot, turn);
@@ -1199,8 +1341,8 @@ export function App() {
       const pool = preferred.length > 0 ? preferred : legal;
       const pick = pool[Math.floor(Math.random() * pool.length)];
       applyLocalMove(
-        pick.from,
-        pick.to,
+        pick.from as Square,
+        pick.to as Square,
         (pick.promotion as Exclude<PieceSymbol, 'p' | 'k'> | undefined) ?? 'q'
       );
     };
@@ -1208,7 +1350,7 @@ export function App() {
     const timeoutGuard = setTimeout(playHybridBotFallback, 6500);
 
     const timer = setTimeout(() => {
-      if (hasExotic) {
+      if (hasExotic || variantId === 'atomic' || variantId === 'horde') {
         playHybridBotFallback();
         return;
       }
@@ -1251,6 +1393,7 @@ export function App() {
     displayedFen,
     displayedExoticPieces,
     botDifficulty,
+    variantId,
     applyLocalMove,
   ]);
 
@@ -1451,8 +1594,8 @@ export function App() {
         msg.type === 'draw_declined' ||
         msg.type === 'opponent_status'
       ) {
-        const myColor = msg.yourColor ?? onlineColorRef.current ?? 'w';
-        const oppColor = myColor === 'w' ? 'b' : 'w';
+        const myColor = msg.isSpectator ? null : msg.yourColor ?? onlineColorRef.current ?? 'w';
+        const oppColor = myColor === 'b' ? 'w' : 'b';
         const oppInfo = msg.players?.[oppColor];
 
         setOnlinePlayers({
@@ -1465,12 +1608,20 @@ export function App() {
           roomCode: msg.roomCode ?? null,
           rated: Boolean(msg.rated),
           playerColor: myColor,
+          isSpectator: Boolean(msg.isSpectator),
+          spectatorCount: msg.spectatorCount ?? 0,
           opponentConnected: Boolean(oppInfo?.connected),
-          opponentName: oppInfo?.name ?? 'Waiting for opponent...',
+          opponentName: msg.isSpectator
+            ? `${msg.players?.w?.name ?? 'White'} vs ${msg.players?.b?.name ?? 'Black'}`
+            : oppInfo?.name ?? 'Waiting for opponent...',
           drawOfferedBy: msg.drawOfferedBy ?? null,
           eloUpdates: msg.eloUpdates ?? null,
           error: null,
         });
+
+        if (msg.checkCounts) {
+          setCheckCounts(msg.checkCounts);
+        }
 
         if (msg.clocks) {
           setClocks({ w: msg.clocks.w, b: msg.clocks.b });
@@ -1482,6 +1633,8 @@ export function App() {
           baseStateRef.current = { fen: startFen, exotic: msg.exoticPieces ?? {} };
           setBaseFen(startFen);
           setBaseExoticPieces(msg.exoticPieces ?? {});
+          setCheckCounts({ w: 0, b: 0 });
+          setPremove(null);
           if (msg.variant) {
             setVariantId(msg.variant as BoardVariantId);
           }
@@ -1492,8 +1645,9 @@ export function App() {
           setRematchOfferedBy(null);
           setSelectedSquare(null);
           clearAnnotations();
-          setOrientation(myColor);
-          setCameraPreset(myColor === 'w' ? 'white' : 'black');
+          const orientSide: PlayerColor = myColor ?? 'w';
+          setOrientation(orientSide);
+          setCameraPreset(orientSide === 'w' ? 'white' : 'black');
           setCameraTrigger((t) => t + 1);
           if (msg.type === 'game_start') {
             setChatMessages([]);
@@ -1543,8 +1697,12 @@ export function App() {
             setMoveHistory([]);
             setViewPly(0);
           }
-          setOrientation(myColor);
-          setCameraPreset(myColor === 'w' ? 'white' : 'black');
+          if (msg.variant) {
+            setVariantId(msg.variant as BoardVariantId);
+          }
+          const orientSide: PlayerColor = myColor ?? 'w';
+          setOrientation(orientSide);
+          setCameraPreset(orientSide === 'w' ? 'white' : 'black');
           setCameraTrigger((t) => t + 1);
         }
 
@@ -1562,12 +1720,13 @@ export function App() {
             ) {
               return prev;
             }
-            const applied = applyHybridMove(
+            const applied = applyVariantMove(
               lastFen,
               lastExotic,
               msg.lastMove!.from as Square,
               msg.lastMove!.to as Square,
-              (msg.lastMove!.promotion as Exclude<PieceSymbol, 'p' | 'k'>) || 'q'
+              (msg.lastMove!.promotion as Exclude<PieceSymbol, 'p' | 'k'>) || 'q',
+              msg.variant || variantId
             );
             if (!applied) {
               // Authoritative server sync fallback so client never desyncs
@@ -1599,11 +1758,45 @@ export function App() {
             const next = [...prev, rec];
             setViewPly(next.length);
             playSoundForMove(moved.san, moved.flags, msg.status === 'ended');
+
+            // Auto-execute queued premove when turn switches to us
+            const queued = premoveRef.current;
+            if (
+              queued &&
+              !msg.isSpectator &&
+              msg.status === 'playing' &&
+              msg.turn &&
+              msg.turn === onlineColorRef.current &&
+              msg.roomCode
+            ) {
+              setPremove(null);
+              const nextFen = msg.fen ?? applied.fen;
+              const nextExotic = msg.exoticPieces ?? applied.exoticPieces ?? {};
+              const legal = getVariantLegalMoves(nextFen, nextExotic, queued.from, msg.variant || variantId);
+              if (legal.some((m) => m.to === queued.to)) {
+                setTimeout(() => {
+                  onlineClient
+                    .send({
+                      type: 'make_move',
+                      roomCode: msg.roomCode,
+                      from: queued.from,
+                      to: queued.to,
+                      promotion: 'q',
+                    })
+                    .catch(() => {});
+                }, 40);
+              }
+            } else if (msg.turn !== onlineColorRef.current) {
+              setPremove(null);
+            }
+
             return next;
           });
         }
 
         if (msg.type === 'game_over' && msg.result) {
+          setPremove(null);
+          setPlayerStats(awardPlayerXp(25));
           setGameOver({
             result: msg.result,
             reason: msg.reason ?? 'Game Over',
@@ -1839,6 +2032,7 @@ export function App() {
     setExploreFen(null);
     setExploreLastMove(null);
     setViewPly(moveHistory.length);
+    if (isMobile) setMobileTab('moves');
     if (moveHistory.length > 0) {
       setTimeout(() => handleRunGameReview(), 100);
     }
@@ -1920,6 +2114,7 @@ export function App() {
       if (onlineRoom.status === 'waiting') return `Waiting in room ${onlineRoom.roomCode}...`;
       if (onlineRoom.status === 'searching') return 'Searching for online opponent...';
       if (onlineRoom.status === 'disconnected') return 'Online Lobby — Create or Join a Room';
+      if (onlineRoom.isSpectator) return `Spectating ${onlineRoom.roomCode}`;
     }
     if (botThinking) return `${BOT_PROFILES[botDifficulty].name} is thinking...`;
     if (displayedChess.isCheckmate()) {
@@ -1931,7 +2126,11 @@ export function App() {
     }
     if (mode === 'analysis' && exploreFen) return 'Analysis • Custom Variation';
     const turnLabel = displayedChess.turn() === 'w' ? 'White to move' : 'Black to move';
-    return mode === 'analysis' ? `Analysis • ${turnLabel}` : turnLabel;
+    const threeCheckSuffix =
+      variantId === 'three_check' && mode !== 'analysis'
+        ? ` • Checks W:${checkCounts.w}/3 B:${checkCounts.b}/3`
+        : '';
+    return (mode === 'analysis' ? `Analysis • ${turnLabel}` : turnLabel) + threeCheckSuffix;
   }, [
     gameOver,
     mode,
@@ -2453,6 +2652,23 @@ export function App() {
                   {soundEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
                 </button>
               </div>
+
+              {(() => {
+                const lvl = getLevelFromXp(playerStats.xp);
+                return (
+                  <div className="xp-streak-bar" title="Earn XP by solving puzzles, lessons & finishing games!">
+                    <div className="xp-streak-head">
+                      <strong>
+                        Lv.{lvl.level} {lvl.title}
+                      </strong>
+                      <span>🔥 {playerStats.streakDays}d • {playerStats.xp} XP</span>
+                    </div>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${lvl.progressPct}%` }} />
+                    </div>
+                  </div>
+                );
+              })()}
 
               {currentUser ? (
                 <div className="rail-user-card">
@@ -3270,7 +3486,7 @@ export function App() {
                       )}
                     </div>
 
-                    <label className="field-label">Or Join by Room Code</label>
+                    <label className="field-label">Join or Watch by Room Code</label>
                     <div className="chat-input-row">
                       <input
                         type="text"
@@ -3302,6 +3518,25 @@ export function App() {
                       >
                         Join
                       </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={!joinCodeInput.trim()}
+                        title="Spectate live game"
+                        onClick={() => {
+                          onlineClient
+                            .send({
+                              type: 'watch_room',
+                              roomCode: joinCodeInput.trim(),
+                              playerName,
+                            })
+                            .catch((err) =>
+                              setOnlineRoom((p) => ({ ...p, error: String(err.message || err) }))
+                            );
+                        }}
+                      >
+                        <Eye size={13} /> Watch
+                      </button>
                     </div>
                   </>
                 )}
@@ -3310,8 +3545,18 @@ export function App() {
                   <>
                     <div className="room-code-box">
                       <div>
-                        <div className="muted-text">
-                          Room Code • {onlineRoom.rated ? 'Rated (Elo)' : 'Casual'}
+                        <div className="muted-text" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span>Room • {onlineRoom.rated ? 'Rated (Elo)' : 'Casual'}</span>
+                          {onlineRoom.isSpectator && (
+                            <span className="spec-pill">
+                              <Eye size={10} /> Spectating
+                            </span>
+                          )}
+                          {(onlineRoom.spectatorCount ?? 0) > 0 && (
+                            <span className="spec-pill">
+                              {onlineRoom.spectatorCount} watching
+                            </span>
+                          )}
                         </div>
                         <div className="room-code-value">{onlineRoom.roomCode}</div>
                       </div>
@@ -3450,6 +3695,27 @@ export function App() {
                           ))
                         )}
                       </div>
+                      <div className="quick-react-row">
+                        {['GG!', 'Well played!', 'Nice move!', 'Whoa!'].map((rx) => (
+                          <button
+                            key={rx}
+                            type="button"
+                            className="quick-react-btn"
+                            onClick={() => {
+                              if (!onlineRoom.roomCode) return;
+                              onlineClient
+                                .send({
+                                  type: 'chat_message',
+                                  roomCode: onlineRoom.roomCode,
+                                  text: rx,
+                                })
+                                .catch(() => {});
+                            }}
+                          >
+                            {rx}
+                          </button>
+                        ))}
+                      </div>
                       <form
                         className="chat-input-row"
                         onSubmit={(e) => {
@@ -3583,9 +3849,50 @@ export function App() {
                           {isLessons ? 'Interactive Lessons' : 'Tactical Puzzles'}
                         </span>
                         <span className="pill-badge">
-                          {solvedCount}/{list.length} Solved
+                          {isLessons
+                            ? `${solvedCount}/${list.length} Solved`
+                            : `Rush Best: ${playerStats.puzzleRushBest}`}
                         </span>
                       </div>
+
+                      {!isLessons && (
+                        <>
+                          <div className="segmented-3" style={{ gridTemplateColumns: '1fr 1fr', marginBottom: 8 }}>
+                            <button
+                              type="button"
+                              className={`seg-btn ${!rushMode ? 'is-active' : ''}`}
+                              onClick={() => {
+                                setRushMode(false);
+                                setRushActive(false);
+                              }}
+                            >
+                              Practice Mode
+                            </button>
+                            <button
+                              type="button"
+                              className={`seg-btn ${rushMode ? 'is-active' : ''}`}
+                              onClick={() => {
+                                setRushMode(true);
+                                setRushActive(true);
+                                setRushScore(0);
+                                setRushStrikes(0);
+                                setRushSeconds(180);
+                                setActivePuzzleIndex(0);
+                                loadChallenge(list[0]);
+                              }}
+                            >
+                              ⚡ Puzzle Rush (3m)
+                            </button>
+                          </div>
+                          {rushMode && (
+                            <div className="rush-hud" style={{ marginBottom: 8 }}>
+                              <span>Score: {rushScore}</span>
+                              <span>⏱ {formatClock(rushSeconds)}</span>
+                              <span>{'♥'.repeat(Math.max(0, 3 - rushStrikes))}{'♡'.repeat(Math.min(3, rushStrikes))}</span>
+                            </div>
+                          )}
+                        </>
+                      )}
 
                       <div className="challenge-active-box">
                         <div className="challenge-active-head">
@@ -3676,6 +3983,99 @@ export function App() {
               </div>
             )}
 
+            {/* MOBILE PHONE DEDICATED ANALYSIS STAGE (Board + Eval + Transport together) */}
+            {isMobile && mobileTab === 'moves' && mode === 'analysis' && (
+              <div className="mobile-analysis-stage">
+                <div className="mobile-analysis-board-wrap">
+                  <ChessBoard2D
+                    fen={displayedFen}
+                    exoticPieces={displayedExoticPieces}
+                    orientation={orientation}
+                    theme={theme}
+                    selectedSquare={selectedSquare}
+                    legalMoves={legalMovesForSelected}
+                    lastMove={lastMove}
+                    checkSquare={checkSquare}
+                    bestMoveArrow={bestMoveArrow}
+                    highlightedSquares={effectiveHighlights}
+                    drawnArrows={effectiveArrows}
+                    interactive={isBoardInteractive}
+                    onSquareClick={handleSquareClick}
+                    onToggleHighlight={toggleHighlight}
+                    onToggleArrow={toggleArrow}
+                    onClearAnnotations={clearAnnotations}
+                  />
+                </div>
+                <div className="mobile-analysis-controls">
+                  <div className="mobile-analysis-eval-row">
+                    <span className={`eval-pill ${topEval >= 0 ? 'is-pos' : 'is-neg'}`}>
+                      {topMate !== undefined
+                        ? topMate === 0
+                          ? '#'
+                          : `M${Math.abs(topMate)}`
+                        : `${topEval >= 0 ? '+' : ''}${(topEval / 100).toFixed(1)}`}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-xs btn-secondary"
+                      onClick={() => setMobileTab('board')}
+                    >
+                      Full 3D Board
+                    </button>
+                  </div>
+                  <div className="muted-text">
+                    Move {viewPly}/{moveHistory.length} • {engineName}
+                  </div>
+                  <div className="mobile-transport-grid">
+                    <button
+                      type="button"
+                      className="btn-xs btn-secondary"
+                      disabled={viewPly === 0}
+                      onClick={() => {
+                        setExploreFen(null);
+                        setViewPly(0);
+                      }}
+                    >
+                      <ChevronFirst size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-xs btn-secondary"
+                      disabled={viewPly === 0}
+                      onClick={() => {
+                        setExploreFen(null);
+                        setViewPly((p) => Math.max(0, p - 1));
+                      }}
+                    >
+                      <ChevronLeft size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-xs btn-secondary"
+                      disabled={viewPly >= moveHistory.length}
+                      onClick={() => {
+                        setExploreFen(null);
+                        setViewPly((p) => Math.min(moveHistory.length, p + 1));
+                      }}
+                    >
+                      <ChevronRight size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-xs btn-secondary"
+                      disabled={viewPly >= moveHistory.length}
+                      onClick={() => {
+                        setExploreFen(null);
+                        setViewPly(moveHistory.length);
+                      }}
+                    >
+                      <ChevronLast size={13} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* ANALYSIS STUDIO PANEL */}
             {(!isMobile || mobileTab === 'moves') && mode === 'analysis' && (
               <AnalysisPanel
@@ -3697,6 +4097,7 @@ export function App() {
                 totalPlies={moveHistory.length}
                 isExploringLine={exploreFen !== null}
                 savedGames={savedGames}
+                currentOpening={currentOpening}
                 onRunGameReview={handleRunGameReview}
                 onSelectPly={(ply) => {
                   setExploreFen(null);

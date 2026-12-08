@@ -1,6 +1,14 @@
 export type GameMode = 'bot' | 'offline' | 'online' | 'analysis' | 'lessons' | 'puzzles';
 
-export type BoardVariantId = 'standard' | 'exotic_clash' | 'amazon_boss' | 'king_of_the_hill';
+export type BoardVariantId =
+  | 'standard'
+  | 'exotic_clash'
+  | 'amazon_boss'
+  | 'king_of_the_hill'
+  | 'three_check'
+  | 'atomic'
+  | 'horde'
+  | 'chess960';
 
 export type AnnotationColor = 'red' | 'green' | 'blue' | 'yellow';
 
@@ -114,7 +122,7 @@ export interface MoveRecord {
   exoticAfter?: import('../../shared/fairyPieces').ExoticPieceMap;
 }
 
-export type BoardThemeId = 'classic' | 'walnut' | 'emerald' | 'obsidian' | 'marble';
+export type BoardThemeId = 'classic' | 'walnut' | 'emerald' | 'obsidian' | 'marble' | 'neon' | 'gold' | 'lava';
 
 export interface BoardTheme {
   id: BoardThemeId;
@@ -230,6 +238,8 @@ export interface OnlineRoomState {
   roomCode: string | null;
   rated: boolean;
   playerColor: PlayerColor | null;
+  isSpectator?: boolean;
+  spectatorCount?: number;
   opponentConnected: boolean;
   opponentName: string;
   drawOfferedBy: PlayerColor | null;

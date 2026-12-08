@@ -2,7 +2,8 @@ import React, { useMemo, useState } from 'react';
 import { Square } from 'chess.js';
 import { Minimize2, Maximize2, Compass } from 'lucide-react';
 import { AnyPieceSymbol, createSafeChess, ExoticPieceMap } from '../../shared/fairyPieces';
-import { BoardTheme, PlayerColor } from '../types/chess';
+import { AnnotationColor, BoardAnnotationArrow, BoardTheme, PlayerColor } from '../types/chess';
+import { ANNOTATION_HEX } from './ChessBoard2D';
 import { PieceSvg } from './PieceSvg';
 
 interface MiniChessBoardProps {
@@ -15,6 +16,8 @@ interface MiniChessBoardProps {
   lastMove: { from: string; to: string } | null;
   checkSquare: Square | null;
   bestMoveArrow: { from: string; to: string } | null;
+  highlightedSquares?: Record<string, AnnotationColor>;
+  drawnArrows?: BoardAnnotationArrow[];
   interactive: boolean;
   onSquareClick: (square: Square) => void;
 }
@@ -32,6 +35,8 @@ export const MiniChessBoard: React.FC<MiniChessBoardProps> = ({
   lastMove,
   checkSquare,
   bestMoveArrow,
+  highlightedSquares = {},
+  drawnArrows = [],
   interactive,
   onSquareClick,
 }) => {
@@ -169,6 +174,12 @@ export const MiniChessBoard: React.FC<MiniChessBoardProps> = ({
 
                     {hasLegalDot && !legalCapture && <span className="mini-legal-dot" />}
                     {hasLegalDot && legalCapture && <span className="mini-legal-ring" />}
+                    {highlightedSquares[sq] && (
+                      <span
+                        className="square-annotation-overlay"
+                        style={{ backgroundColor: ANNOTATION_HEX[highlightedSquares[sq]] }}
+                      />
+                    )}
 
                     {piece && (
                       <span className="mini-piece">
@@ -181,7 +192,7 @@ export const MiniChessBoard: React.FC<MiniChessBoardProps> = ({
             )}
           </div>
 
-          {bestMoveArrow && (
+          {(bestMoveArrow || drawnArrows.length > 0) && (
             <svg className="mini-arrow-overlay" viewBox="0 0 100 100">
               <defs>
                 <marker
@@ -194,8 +205,39 @@ export const MiniChessBoard: React.FC<MiniChessBoardProps> = ({
                 >
                   <path d="M0,0 L4,2 L0,4 Z" fill="#22c55e" />
                 </marker>
+                {(['red', 'green', 'blue', 'yellow'] as AnnotationColor[]).map((c) => (
+                  <marker
+                    key={c}
+                    id={`mini-ann-arrow-${c}`}
+                    markerWidth="4"
+                    markerHeight="4"
+                    refX="2.5"
+                    refY="2"
+                    orient="auto"
+                  >
+                    <path d="M0,0 L4,2 L0,4 Z" fill={ANNOTATION_HEX[c]} />
+                  </marker>
+                ))}
               </defs>
-              {(() => {
+              {drawnArrows.map((arr, idx) => {
+                const p1 = squareToPercent(arr.from);
+                const p2 = squareToPercent(arr.to);
+                return (
+                  <line
+                    key={`${arr.from}-${arr.to}-${idx}`}
+                    x1={p1.x}
+                    y1={p1.y}
+                    x2={p2.x}
+                    y2={p2.y}
+                    stroke={ANNOTATION_HEX[arr.color]}
+                    strokeWidth="2.8"
+                    strokeOpacity="0.9"
+                    strokeLinecap="round"
+                    markerEnd={`url(#mini-ann-arrow-${arr.color})`}
+                  />
+                );
+              })}
+              {bestMoveArrow && (() => {
                 const p1 = squareToPercent(bestMoveArrow.from);
                 const p2 = squareToPercent(bestMoveArrow.to);
                 return (

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -7,16 +7,19 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Compass,
   Copy,
   Cpu,
   History,
   Lightbulb,
   Play,
+  Search,
   Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { CLASSIC_GAMES } from '../constants/chessConfig';
+import { loadOpeningsBook, OpeningEntry } from '../services/openingsService';
 import {
   AnalyzedMove,
   EngineLine,
@@ -51,6 +54,7 @@ interface AnalysisPanelProps {
   onLoadPgnOrFen: (input: string) => string | null;
   onLoadSavedGame: (game: SavedGame) => void;
   onDeleteSavedGame: (id: string) => void;
+  currentOpening?: OpeningEntry | null;
 }
 
 const BADGE_META: Record<MoveClassification, { label: string; symbol: string; color: string }> = {
@@ -107,11 +111,34 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
   onLoadPgnOrFen,
   onLoadSavedGame,
   onDeleteSavedGame,
+  currentOpening,
 }) => {
-  const [subTab, setSubTab] = useState<'engine' | 'import' | 'history'>('engine');
+  const [subTab, setSubTab] = useState<'engine' | 'openings' | 'import' | 'history'>('engine');
+  const [openingsBook, setOpeningsBook] = useState<OpeningEntry[]>([]);
+  const [openingQuery, setOpeningQuery] = useState('');
+  const [ecoFilter, setEcoFilter] = useState<'ALL' | 'A' | 'B' | 'C' | 'D' | 'E'>('ALL');
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [copiedType, setCopiedType] = useState<'fen' | 'pgn' | null>(null);
+
+  useEffect(() => {
+    loadOpeningsBook().then(setOpeningsBook).catch(() => {});
+  }, []);
+
+  const filteredOpenings = useMemo(() => {
+    const q = openingQuery.trim().toLowerCase();
+    return openingsBook
+      .filter((o) => {
+        if (ecoFilter !== 'ALL' && !o.e.startsWith(ecoFilter)) return false;
+        if (!q) return true;
+        return (
+          o.n.toLowerCase().includes(q) ||
+          o.e.toLowerCase().includes(q) ||
+          o.m.toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 75);
+  }, [openingsBook, openingQuery, ecoFilter]);
 
   const currentAnalysis =
     !isExploringLine && currentPly > 0 ? analyzedMoves[currentPly - 1] : undefined;
@@ -147,23 +174,39 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
           className={`subtab-btn ${subTab === 'engine' ? 'is-active' : ''}`}
           onClick={() => setSubTab('engine')}
         >
-          <Cpu size={14} /> Engine & Review
+          <Cpu size={13} /> Review
+        </button>
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'openings' ? 'is-active' : ''}`}
+          onClick={() => setSubTab('openings')}
+        >
+          <Compass size={13} /> Openings
         </button>
         <button
           type="button"
           className={`subtab-btn ${subTab === 'import' ? 'is-active' : ''}`}
           onClick={() => setSubTab('import')}
         >
-          <Upload size={14} /> PGN / FEN
+          <Upload size={13} /> PGN
         </button>
         <button
           type="button"
           className={`subtab-btn ${subTab === 'history' ? 'is-active' : ''}`}
           onClick={() => setSubTab('history')}
         >
-          <History size={14} /> History ({savedGames.length})
+          <History size={13} /> History ({savedGames.length})
         </button>
       </div>
+
+      {currentOpening && (
+        <div className="opening-detected-pill">
+          <BookOpen size={13} />
+          <span>
+            <strong>{currentOpening.e}</strong> · {currentOpening.n}
+          </span>
+        </div>
+      )}
 
       {isExploringLine && (
         <div className="explore-banner">
@@ -410,6 +453,60 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
               />
             </>
           )}
+        </div>
+      )}
+
+      {subTab === 'openings' && (
+        <div className="analysis-section">
+          <div className="openings-search-row">
+            <Search size={14} />
+            <input
+              type="text"
+              className="text-input"
+              placeholder="Search 1,500 openings (e.g. Sicilian, C50, Gambit)..."
+              value={openingQuery}
+              onChange={(e) => setOpeningQuery(e.target.value)}
+            />
+          </div>
+
+          <div className="eco-filter-row">
+            {(['ALL', 'A', 'B', 'C', 'D', 'E'] as const).map((vol) => (
+              <button
+                key={vol}
+                type="button"
+                className={`seg-btn ${ecoFilter === vol ? 'is-active' : ''}`}
+                onClick={() => setEcoFilter(vol)}
+              >
+                {vol === 'ALL' ? `All (${openingsBook.length})` : `ECO ${vol}`}
+              </button>
+            ))}
+          </div>
+
+          <div className="openings-list">
+            {openingsBook.length === 0 ? (
+              <div className="muted-text small-pad">Loading ECO openings library...</div>
+            ) : filteredOpenings.length === 0 ? (
+              <div className="muted-text small-pad">No matching openings found.</div>
+            ) : (
+              filteredOpenings.map((op, idx) => (
+                <button
+                  key={`${op.e}-${idx}`}
+                  type="button"
+                  className="opening-row-item"
+                  onClick={() => {
+                    onLoadPgnOrFen(op.m);
+                    setSubTab('engine');
+                  }}
+                >
+                  <div className="opening-row-top">
+                    <span className="eco-code-tag">{op.e}</span>
+                    <strong>{op.n}</strong>
+                  </div>
+                  <div className="opening-row-moves">{op.m}</div>
+                </button>
+              ))
+            )}
+          </div>
         </div>
       )}
 

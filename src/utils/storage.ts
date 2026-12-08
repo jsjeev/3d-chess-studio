@@ -34,3 +34,77 @@ export function deleteSavedGame(id: string): SavedGame[] {
   }
   return next;
 }
+
+export interface PlayerProgressStats {
+  xp: number;
+  streakDays: number;
+  lastActiveDate: string;
+  puzzleRushBest: number;
+}
+
+const PROGRESS_KEY = 'grandmaster_3d_player_progress_v1';
+
+function todayIsoDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+export function getLevelFromXp(xp: number): { level: number; title: string; progressPct: number } {
+  const level = Math.max(1, Math.floor(xp / 100) + 1);
+  const progressPct = xp % 100;
+  const title =
+    level >= 15
+      ? 'Grandmaster'
+      : level >= 10
+      ? 'Master'
+      : level >= 6
+      ? 'Tactician'
+      : level >= 3
+      ? 'Club Player'
+      : 'Apprentice';
+  return { level, title, progressPct };
+}
+
+export function loadPlayerProgress(): PlayerProgressStats {
+  try {
+    const raw = localStorage.getItem(PROGRESS_KEY);
+    if (!raw) {
+      return { xp: 0, streakDays: 1, lastActiveDate: todayIsoDate(), puzzleRushBest: 0 };
+    }
+    const parsed = JSON.parse(raw) as Partial<PlayerProgressStats>;
+    return {
+      xp: Number(parsed.xp || 0),
+      streakDays: Math.max(1, Number(parsed.streakDays || 1)),
+      lastActiveDate: String(parsed.lastActiveDate || todayIsoDate()),
+      puzzleRushBest: Number(parsed.puzzleRushBest || 0),
+    };
+  } catch {
+    return { xp: 0, streakDays: 1, lastActiveDate: todayIsoDate(), puzzleRushBest: 0 };
+  }
+}
+
+export function awardPlayerXp(amount: number, newRushScore?: number): PlayerProgressStats {
+  const prev = loadPlayerProgress();
+  const today = todayIsoDate();
+  let streakDays = prev.streakDays;
+  if (prev.lastActiveDate !== today) {
+    const prevDate = new Date(prev.lastActiveDate);
+    const curDate = new Date(today);
+    const diffDays = Math.round((curDate.getTime() - prevDate.getTime()) / (1000 * 60 * 60 * 24));
+    streakDays = diffDays === 1 ? prev.streakDays + 1 : 1;
+  }
+  const next: PlayerProgressStats = {
+    xp: Math.max(0, prev.xp + amount),
+    streakDays,
+    lastActiveDate: today,
+    puzzleRushBest:
+      typeof newRushScore === 'number'
+        ? Math.max(prev.puzzleRushBest, newRushScore)
+        : prev.puzzleRushBest,
+  };
+  try {
+    localStorage.setItem(PROGRESS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}

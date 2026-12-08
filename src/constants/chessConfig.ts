@@ -98,6 +98,30 @@ export const BOARD_THEMES: Record<string, BoardTheme> = {
     frameColor: '#1e293b',
     coordColor: '#cbd5e1',
   },
+  neon: {
+    id: 'neon',
+    name: 'Cyber Neon',
+    lightSquare: '#1e293b',
+    darkSquare: '#0f172a',
+    frameColor: '#020617',
+    coordColor: '#38bdf8',
+  },
+  gold: {
+    id: 'gold',
+    name: 'Royal Gold',
+    lightSquare: '#fef3c7',
+    darkSquare: '#92400e',
+    frameColor: '#451a03',
+    coordColor: '#fbbf24',
+  },
+  lava: {
+    id: 'lava',
+    name: 'Lava & Ice',
+    lightSquare: '#e0f2fe',
+    darkSquare: '#991b1b',
+    frameColor: '#1c1917',
+    coordColor: '#fda4af',
+  },
 };
 
 export const CLASSIC_GAMES = [

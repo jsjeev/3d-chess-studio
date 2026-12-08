@@ -11,7 +11,10 @@ export interface ServerRoomPayload {
   exoticPieces?: ExoticPieceMap;
   pgn?: string;
   turn?: 'w' | 'b';
-  yourColor?: 'w' | 'b';
+  yourColor?: 'w' | 'b' | null;
+  isSpectator?: boolean;
+  spectatorCount?: number;
+  checkCounts?: { w: number; b: number };
   clocks?: { w: number; b: number };
   timeControl?: { id: string; label: string; initialSeconds: number; incrementSeconds: number };
   players?: {

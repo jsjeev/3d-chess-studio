@@ -196,6 +196,24 @@ test('3D Chess Server HTTP + WebSocket multiplayer flow', async (t) => {
   assert.equal(vCreated.type, 'room_created');
   assert.equal(vCreated.variant, 'exotic_clash');
   assert.ok(vCreated.exoticPieces?.d1, 'Exotic Clash has hybrid pieces on starting squares');
+
+  // 5. Spectator watches room & Chess960 generates randomized FEN
+  v2.ws.send(JSON.stringify({ type: 'watch_room', roomCode: vCreated.roomCode, playerName: 'Watcher' }));
+  const specJoin1 = await v1.nextMsg();
+  const specJoin2 = await v2.nextMsg();
+  assert.equal(specJoin2.isSpectator, true);
+  assert.equal(specJoin2.spectatorCount, 1);
+  assert.equal(specJoin1.spectatorCount, 1);
+
   v1.ws.close();
   v2.ws.close();
+
+  const c960 = await connectWs();
+  c960.ws.send(
+    JSON.stringify({ type: 'create_room', playerName: 'BobbyF', colorPref: 'w', variant: 'chess960' })
+  );
+  const c960Room = await c960.nextMsg();
+  assert.equal(c960Room.variant, 'chess960');
+  assert.ok(c960Room.fen && c960Room.fen.includes('PPPPPPPP'), 'Chess960 valid FEN returned');
+  c960.ws.close();
 });

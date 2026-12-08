@@ -1,4 +1,5 @@
 import { Chess } from 'chess.js';
+import { findOpeningForFen } from '../services/openingsService';
 import { analyzePosition } from './chessAI';
 import { buildMoveCoachFeedback } from './moveCoach';
 import { AnalyzedMove, EngineLine, GameSummary, MoveClassification, MoveRecord } from '../types/chess';
@@ -128,7 +129,7 @@ export function buildAnalyzedMoveFromLines(
     wasOnlyGoodMove = gap >= 160;
   }
 
-  const classification = classifyMove(
+  const rawClassification = classifyMove(
     playedUci,
     bestBefore?.bestMoveUci,
     winBeforeForMover,
@@ -138,6 +139,12 @@ export function buildAnalyzedMoveFromLines(
     wasOnlyGoodMove
   );
 
+  const bookOpening = m.ply <= 14 && cpLoss <= 45 ? findOpeningForFen(m.fenAfter) : null;
+  const classification: MoveClassification =
+    bookOpening && rawClassification !== 'brilliant' && rawClassification !== 'great'
+      ? 'book'
+      : rawClassification;
+
   const coach = buildMoveCoachFeedback({
     move: m,
     classification,
@@ -145,6 +152,15 @@ export function buildAnalyzedMoveFromLines(
     bestBefore,
     bestAfter,
   });
+
+  const explanation =
+    classification === 'book' && bookOpening
+      ? `Opening Book (ECO ${bookOpening.e}): ${bookOpening.n}.`
+      : coach.explanation;
+  const coachingTip =
+    classification === 'book' && bookOpening
+      ? `Standard theory in the ${bookOpening.n} — keep developing pieces and castle safely.`
+      : coach.coachingTip;
 
   return {
     ply: m.ply,
@@ -164,8 +180,8 @@ export function buildAnalyzedMoveFromLines(
     bestMoveSan: bestBefore?.bestMoveSan,
     cpLoss,
     classification,
-    explanation: coach.explanation,
-    coachingTip: coach.coachingTip,
+    explanation,
+    coachingTip,
     reviewHighlights: coach.reviewHighlights,
     reviewArrows: coach.reviewArrows,
   };

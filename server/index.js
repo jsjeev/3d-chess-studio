@@ -15,7 +15,6 @@ import {
   verifySessionToken,
 } from './auth.js';
 import {
-  applyHybridMove,
   createSafeChess,
 } from '../shared/fairyPieces.js';
 import {
@@ -27,7 +26,7 @@ import {
   applyExtremeBoardPower,
   applySingleBoardPieceEdit,
 } from '../shared/extremePowers.js';
-import { getVariantConfig, HILL_SQUARES } from '../shared/variants.js';
+import { applyVariantMove, getVariantConfig } from '../shared/variants.js';
 
 loadEnvFile();
 
@@ -156,6 +155,8 @@ function broadcastRoomState(room, eventType, extra = {}) {
     pgn: room.chess.pgn(),
     turn: room.chess.turn(),
     clocks: { ...room.clocks },
+    checkCounts: room.checkCounts || { w: 0, b: 0 },
+    spectatorCount: room.spectators ? room.spectators.size : 0,
     timeControl: room.timeControl,
     players: {
       w: formatPlayerSummary(room.players.w),
@@ -170,10 +171,17 @@ function broadcastRoomState(room, eventType, extra = {}) {
   };
 
   if (room.players.w?.ws) {
-    sendJson(room.players.w.ws, { ...payloadBase, yourColor: 'w' });
+    sendJson(room.players.w.ws, { ...payloadBase, yourColor: 'w', isSpectator: false });
   }
   if (room.players.b?.ws) {
-    sendJson(room.players.b.ws, { ...payloadBase, yourColor: 'b' });
+    sendJson(room.players.b.ws, { ...payloadBase, yourColor: 'b', isSpectator: false });
+  }
+  if (room.spectators) {
+    for (const specWs of room.spectators) {
+      if (specWs && specWs.readyState === 1) {
+        sendJson(specWs, { ...payloadBase, yourColor: null, isSpectator: true });
+      }
+    }
   }
 }
 
@@ -240,6 +248,7 @@ function startRoomGame(room) {
   const v = getVariantConfig(room.variant);
   room.chess = createSafeChess(v.fen);
   room.exoticPieces = { ...(v.exoticPieces || {}) };
+  room.checkCounts = { w: 0, b: 0 };
   room.totalPlies = 0;
   room.forceRatedOnEnd = false;
   room.status = 'playing';
@@ -298,6 +307,10 @@ function cleanupClientRooms(ws) {
   removeFromQueue(ws);
   for (const [code, room] of rooms.entries()) {
     let changed = false;
+    let specRemoved = false;
+    if (room.spectators?.delete(ws)) {
+      specRemoved = true;
+    }
     for (const color of ['w', 'b']) {
       if (room.players[color]?.ws === ws) {
         room.players[color].ws = null;
@@ -343,6 +356,8 @@ function cleanupClientRooms(ws) {
         }
         broadcastRoomState(room, 'opponent_status');
       }
+    } else if (specRemoved) {
+      broadcastRoomState(room, 'opponent_status');
     }
   }
 }
@@ -719,6 +734,8 @@ wss.on('connection', (ws, req) => {
         variant: variantCfg.id,
         chess: createSafeChess(variantCfg.fen),
         exoticPieces: { ...(variantCfg.exoticPieces || {}) },
+        checkCounts: { w: 0, b: 0 },
+        spectators: new Set(),
         status: 'waiting',
         timeControl,
         clocks: { w: timeControl.initialSeconds, b: timeControl.initialSeconds },
@@ -737,6 +754,20 @@ wss.on('connection', (ws, req) => {
       };
       rooms.set(code, room);
       broadcastRoomState(room, 'room_created');
+      return;
+    }
+
+    if (type === 'watch_room') {
+      cleanupClientRooms(ws);
+      const code = String(msg.roomCode || '').trim().toUpperCase();
+      const room = rooms.get(code);
+      if (!room) {
+        sendJson(ws, { type: 'error', message: `Room "${code}" not found.` });
+        return;
+      }
+      if (!room.spectators) room.spectators = new Set();
+      room.spectators.add(ws);
+      broadcastRoomState(room, 'room_rejoined');
       return;
     }
 
@@ -844,6 +875,8 @@ wss.on('connection', (ws, req) => {
           variant: variantCfg.id,
           chess: createSafeChess(variantCfg.fen),
           exoticPieces: { ...(variantCfg.exoticPieces || {}) },
+          checkCounts: { w: 0, b: 0 },
+          spectators: new Set(),
           status: 'playing',
           timeControl: opponent.timeControl,
           clocks: {
@@ -973,6 +1006,39 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    const isSpectator = Boolean(room.spectators?.has(ws));
+
+    if (type === 'chat_message' && isSpectator) {
+      if (callerIdentity.muted) {
+        sendJson(ws, { type: 'error', message: 'You are muted and cannot send chat messages.' });
+        return;
+      }
+      const now = Date.now();
+      if (!isStaffRole(callerIdentity.role) && now - ws.lastChatAt < 750) {
+        sendJson(ws, { type: 'error', message: 'Chat rate limit: slow down slightly.' });
+        return;
+      }
+      ws.lastChatAt = now;
+      const text = isStaffRole(callerIdentity.role)
+        ? String(msg.text || '').trim().slice(0, 240)
+        : sanitizeChatText(msg.text);
+      if (!text) return;
+      const payload = {
+        type: 'chat_message',
+        senderName: `${callerIdentity.name || 'Spectator'} (Spec)`,
+        senderRole: callerIdentity.role || null,
+        senderTitle: callerIdentity.title || null,
+        text,
+        ts: now,
+      };
+      if (room.players.w?.ws) sendJson(room.players.w.ws, payload);
+      if (room.players.b?.ws) sendJson(room.players.b.ws, payload);
+      for (const specWs of room.spectators) {
+        if (specWs && specWs.readyState === 1) sendJson(specWs, payload);
+      }
+      return;
+    }
+
     if (!senderColor) {
       sendJson(ws, { type: 'error', message: 'You are not a player in this room.' });
       return;
@@ -987,12 +1053,14 @@ wss.on('connection', (ws, req) => {
 
       if (updateActiveClock(room)) return;
 
-      const applied = applyHybridMove(
+      const applied = applyVariantMove(
         room.chess.fen(),
         room.exoticPieces || {},
         msg.from,
         msg.to,
-        msg.promotion || 'q'
+        msg.promotion || 'q',
+        room.variant || 'standard',
+        room.checkCounts || { w: 0, b: 0 }
       );
 
       if (!applied) {
@@ -1002,6 +1070,7 @@ wss.on('connection', (ws, req) => {
 
       room.chess = createSafeChess(applied.fen);
       room.exoticPieces = applied.exoticPieces;
+      room.checkCounts = applied.checkCounts;
       const moveResult = applied.move;
 
       room.totalPlies = (room.totalPlies ?? 0) + 1;
@@ -1016,13 +1085,7 @@ wss.on('connection', (ws, req) => {
       room.lastTickAt = Date.now();
       room.drawOfferedBy = null;
 
-      const hillWin =
-        room.variant === 'king_of_the_hill' &&
-        moveResult.piece === 'k' &&
-        HILL_SQUARES.has(msg.to)
-          ? { result: senderColor === 'w' ? '1-0' : '0-1', reason: 'King of the Hill (Center Reached!)' }
-          : null;
-      const effectiveGameOver = applied.gameOver || hillWin;
+      const effectiveGameOver = applied.gameOver;
 
       if (effectiveGameOver) {
         broadcastRoomState(room, 'move_made', { lastMove: moveResult });
@@ -1110,6 +1173,11 @@ wss.on('connection', (ws, req) => {
       };
       if (room.players.w?.ws) sendJson(room.players.w.ws, payload);
       if (room.players.b?.ws) sendJson(room.players.b.ws, payload);
+      if (room.spectators) {
+        for (const specWs of room.spectators) {
+          if (specWs && specWs.readyState === 1) sendJson(specWs, payload);
+        }
+      }
     }
     } catch (err) {
       console.error('WS message handler error:', err);
