@@ -8,12 +8,32 @@ import {
   STAFF_RANK_ROLES,
   getRoleRank,
   getRoleTitle,
+  getSlayerTitleDef,
+  getSlayerTitleForDefeatedRole,
   isRolePowersSuppressed,
   isStaffRole,
 } from '../shared/roles.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+export function getDataDir() {
+  if (process.env.CHESS_DATA_DIR) {
+    return path.resolve(process.env.CHESS_DATA_DIR);
+  }
+  if (process.env.RENDER_DISK_PATH) {
+    return path.resolve(process.env.RENDER_DISK_PATH);
+  }
+  try {
+    if (fs.existsSync('/var/data')) {
+      return '/var/data';
+    }
+  } catch {
+    // ignore fs probe error
+  }
+  return path.join(__dirname, 'data');
+}
+
 function getRolesConfigPath() {
   if (process.env.CHESS_ROLES_PATH) {
     return path.resolve(process.env.CHESS_ROLES_PATH);
@@ -25,7 +45,7 @@ function getDbPath() {
   if (process.env.CHESS_DB_PATH) {
     return path.resolve(process.env.CHESS_DB_PATH);
   }
-  return path.join(__dirname, 'data', 'db.json');
+  return path.join(getDataDir(), 'db.json');
 }
 
 function normalizeEmail(email) {
@@ -104,7 +124,11 @@ class JsonDatabase {
       users: [],
       reports: [],
       matches: [],
-      settings: { disableAllStaffPowers: false, disabledPowerRoles: [] },
+      settings: {
+        disableAllStaffPowers: false,
+        disabledPowerRoles: [],
+        allowEarnedSlayerTitles: true,
+      },
     };
     this.loadedPath = null;
   }
@@ -117,6 +141,8 @@ class JsonDatabase {
     return {
       disableAllStaffPowers: Boolean(s.disableAllStaffPowers),
       disabledPowerRoles: validRoles,
+      allowEarnedSlayerTitles:
+        s.allowEarnedSlayerTitles !== undefined ? Boolean(s.allowEarnedSlayerTitles) : true,
     };
   }
 
@@ -228,6 +254,14 @@ class JsonDatabase {
       user.equippedSkin = 'classic-boxwood';
       dirty = true;
     }
+    if (!Array.isArray(user.earnedTitles)) {
+      user.earnedTitles = [];
+      dirty = true;
+    }
+    if (user.activeEarnedTitle === undefined) {
+      user.activeEarnedTitle = null;
+      dirty = true;
+    }
 
     if (dirty) this.save();
     return user;
@@ -252,6 +286,8 @@ class JsonDatabase {
       coins: isMax ? 999999 : Number(user.coins ?? 250),
       unlockedSkins: Array.isArray(user.unlockedSkins) ? user.unlockedSkins : ['classic-boxwood'],
       equippedSkin: user.equippedSkin || 'classic-boxwood',
+      earnedTitles: Array.isArray(user.earnedTitles) ? user.earnedTitles : [],
+      activeEarnedTitle: user.activeEarnedTitle || null,
       fairPlayAccepted: isStaffRole(user.role) ? true : Boolean(user.fairPlayAccepted),
       banned: Boolean(user.banned),
       muted: Boolean(user.muted),
@@ -321,6 +357,8 @@ class JsonDatabase {
       coins: isMaxRank ? 999999 : isStaff ? 1000 : 250,
       unlockedSkins: ['classic-boxwood'],
       equippedSkin: 'classic-boxwood',
+      earnedTitles: [],
+      activeEarnedTitle: null,
       fairPlayAccepted: isStaff,
       banned: false,
       muted: false,
@@ -358,6 +396,7 @@ class JsonDatabase {
       'super_admin_3',
       'co_owner',
       'owner',
+      'god',
     ].includes(profile?.role)
       ? profile.role
       : 'player';
@@ -404,6 +443,8 @@ class JsonDatabase {
       coins: isMax ? 999999 : Number(profile?.coins ?? 250),
       unlockedSkins: Array.isArray(profile?.unlockedSkins) ? profile.unlockedSkins : ['classic-boxwood'],
       equippedSkin: String(profile?.equippedSkin || 'classic-boxwood'),
+      earnedTitles: Array.isArray(profile?.earnedTitles) ? profile.earnedTitles : [],
+      activeEarnedTitle: profile?.activeEarnedTitle || null,
       fairPlayAccepted: isStaffRole(role) ? true : Boolean(profile?.fairPlayAccepted),
       banned: false,
       muted: false,
@@ -534,6 +575,7 @@ class JsonDatabase {
         username: u.username,
         role: u.role,
         title: u.title,
+        activeEarnedTitle: u.activeEarnedTitle || null,
         elo: u.elo,
         peakElo: u.peakElo,
         wins: u.wins,
@@ -650,6 +692,49 @@ class JsonDatabase {
     }
     this.save();
     return this.sanitizeUser(u);
+  }
+
+  awardSlayerTitleForWin(winnerUserId, defeatedRole) {
+    this.ensureLoaded();
+    if (!this.getPowerLockSettings().allowEarnedSlayerTitles) {
+      return { unlocked: false, disabled: true };
+    }
+    const def = getSlayerTitleForDefeatedRole(defeatedRole);
+    if (!def) return { unlocked: false };
+    const winner = this.findUserById(winnerUserId);
+    if (!winner) return { unlocked: false };
+    if (!Array.isArray(winner.earnedTitles)) winner.earnedTitles = [];
+    const newlyEarned = !winner.earnedTitles.includes(def.title);
+    if (newlyEarned) {
+      winner.earnedTitles.push(def.title);
+    }
+    const curDef = getSlayerTitleDef(winner.activeEarnedTitle);
+    if (!winner.activeEarnedTitle || (curDef && def.tierRank > curDef.tierRank)) {
+      winner.activeEarnedTitle = def.title;
+    }
+    this.save();
+    return {
+      unlocked: true,
+      newlyEarned,
+      title: def.title,
+      icon: def.icon,
+      description: def.description,
+      user: this.sanitizeUser(winner),
+    };
+  }
+
+  setEquippedEarnedTitle(userId, title) {
+    this.ensureLoaded();
+    const user = this.findUserById(userId);
+    if (!user) return { error: 'User not found.' };
+    if (!Array.isArray(user.earnedTitles)) user.earnedTitles = [];
+    const clean = title ? String(title).trim() : null;
+    if (clean && !user.earnedTitles.includes(clean)) {
+      return { error: 'Defeat a player of that rank first to unlock this title.' };
+    }
+    user.activeEarnedTitle = clean;
+    this.save();
+    return { user: this.sanitizeUser(user) };
   }
 
   setUserCoins(targetUserId, coins) {

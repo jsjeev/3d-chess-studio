@@ -126,3 +126,64 @@ export function getRolePermissions(role, powerLock = null) {
     canUseGodPowers: rank >= ROLE_RANK.god,
   };
 }
+
+export const SLAYER_TITLE_DEFS = [
+  {
+    rankRole: 'god',
+    title: 'Godslayer',
+    icon: '⚔️',
+    description: 'Defeated God (9999 Elo) in an online match',
+    tierRank: 7,
+  },
+  {
+    rankRole: 'owner',
+    title: 'Kingslayer',
+    icon: '👑',
+    description: 'Defeated an Owner in an online match',
+    tierRank: 6,
+  },
+  {
+    rankRole: 'co_owner',
+    title: 'Thronebreaker',
+    icon: '🗡️',
+    description: 'Defeated a Co-Owner in an online match',
+    tierRank: 5,
+  },
+  {
+    rankRole: 'super_admin_3',
+    title: 'Titanbane',
+    icon: '🔥',
+    description: 'Defeated a Super Admin T3 in an online match',
+    tierRank: 4,
+  },
+  {
+    rankRole: 'super_admin_2',
+    title: 'Stormbreaker',
+    icon: '⚡',
+    description: 'Defeated a Super Admin T2 in an online match',
+    tierRank: 3,
+  },
+  {
+    rankRole: 'super_admin_1',
+    title: 'Vanguard Slayer',
+    icon: '🛡️',
+    description: 'Defeated a Super Admin T1 in an online match',
+    tierRank: 2,
+  },
+  {
+    rankRole: 'admin',
+    title: 'Sentinel Hunter',
+    icon: '🏹',
+    description: 'Defeated an Admin in an online match',
+    tierRank: 1,
+  },
+];
+
+export function getSlayerTitleForDefeatedRole(defeatedRole) {
+  return SLAYER_TITLE_DEFS.find((d) => d.rankRole === defeatedRole) || null;
+}
+
+export function getSlayerTitleDef(titleName) {
+  if (!titleName) return null;
+  return SLAYER_TITLE_DEFS.find((d) => d.title === titleName) || null;
+}

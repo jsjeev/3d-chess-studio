@@ -213,6 +213,35 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
   assert.equal(overOwner.eloUpdates.w.after, 9999);
   assert.equal(overOwner.eloUpdates.w.delta, 0);
   assert.ok(overPlayer.eloUpdates.b.after >= 1200);
+  assert.equal(overPlayer.earnedSlayerTitle?.title, 'Godslayer');
+  assert.equal(overPlayer.earnedSlayerTitle?.newlyEarned, true);
+
+  // Challenger1 can choose whether to equip/hide earned cool titles (locked Kingslayer denied)
+  const lockedTitleRes = await fetch(`${BASE_URL}/api/auth/equipped-title`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ title: 'Kingslayer' }),
+  });
+  assert.equal(lockedTitleRes.status, 400);
+
+  const hideTitleRes = await fetch(`${BASE_URL}/api/auth/equipped-title`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ title: null }),
+  });
+  assert.equal(hideTitleRes.status, 200);
+  const hiddenTitleJson = await hideTitleRes.json();
+  assert.equal(hiddenTitleJson.user.activeEarnedTitle, null);
+
+  const equipGodslayerRes = await fetch(`${BASE_URL}/api/auth/equipped-title`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${playerData.token}` },
+    body: JSON.stringify({ title: 'Godslayer' }),
+  });
+  assert.equal(equipGodslayerRes.status, 200);
+  const equippedJson = await equipGodslayerRes.json();
+  assert.equal(equippedJson.user.activeEarnedTitle, 'Godslayer');
+  assert.ok(equippedJson.user.earnedTitles.includes('Godslayer'));
 
   // 4. Owner promotes Challenger1 to Admin, Admin is blocked from Owner-only powers
   const promRes = await fetch(`${BASE_URL}/api/staff/users/${playerData.user.id}/admin`, {
@@ -546,4 +575,114 @@ test('Auth, Owner 9999 Elo, Fair Play exemptions, Admin promotion, and Live Matc
   const restoredSa = await restoredSaMe.json();
   assert.equal(restoredSa.user.email, 'challenger@example.com');
   assert.equal(restoredSa.user.role, 'co_owner');
+  assert.ok(restoredSa.user.earnedTitles.includes('Godslayer'));
+  assert.equal(restoredSa.user.activeEarnedTitle, 'Godslayer');
+});
+
+test('Render updates without AUTH_SECRET never log users out across container wipes', async (t) => {
+  const renderTestPort = 3202;
+  const renderBaseUrl = `http://127.0.0.1:${renderTestPort}`;
+  const tmpDir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'chess-render-a-'));
+  const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'chess-render-b-'));
+  const tmpDb1 = path.join(tmpDir1, 'db.json');
+  const tmpRoles = path.join(tmpDir1, 'roles.json');
+  fs.writeFileSync(tmpRoles, JSON.stringify({ godEmails: ['js.jeev2k@gmail.com'] }), 'utf8');
+
+  t.after(() => {
+    fs.rmSync(tmpDir1, { recursive: true, force: true });
+    fs.rmSync(tmpDir2, { recursive: true, force: true });
+  });
+
+  const envWithoutAuthSecret = { ...process.env };
+  delete envWithoutAuthSecret.AUTH_SECRET;
+  delete envWithoutAuthSecret.CHESS_DATA_DIR;
+  delete envWithoutAuthSecret.RENDER_DISK_PATH;
+
+  const s1 = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      ...envWithoutAuthSecret,
+      PORT: String(renderTestPort),
+      RENDER: 'true',
+      RENDER_SERVICE_ID: 'srv-dcb9jdqvcj2c73ci1s9g',
+      RENDER_SERVICE_NAME: '3d-chess-studio',
+      CHESS_DB_PATH: tmpDb1,
+      CHESS_ROLES_PATH: tmpRoles,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  await waitForServer(s1);
+
+  const regRes = await fetch(`${renderBaseUrl}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: 'persistent_user@example.com',
+      username: 'PersistentOne',
+      password: 'password123',
+    }),
+  });
+  assert.equal(regRes.status, 201);
+  const regJson = await regRes.json();
+  assert.ok(regJson.token);
+
+  s1.kill();
+  await new Promise((r) => setTimeout(r, 250));
+
+  // Start fresh container with brand-new ephemeral db path & zero AUTH_SECRET -> session must survive!
+  const s2 = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      ...envWithoutAuthSecret,
+      PORT: String(renderTestPort),
+      RENDER: 'true',
+      RENDER_SERVICE_ID: 'srv-dcb9jdqvcj2c73ci1s9g',
+      RENDER_SERVICE_NAME: '3d-chess-studio',
+      CHESS_DB_PATH: path.join(tmpDir2, 'db.json'),
+      CHESS_ROLES_PATH: tmpRoles,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => s2.kill());
+  await waitForServer(s2);
+
+  const meAfterUpdate = await fetch(`${renderBaseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${regJson.token}` },
+  });
+  assert.equal(meAfterUpdate.status, 200);
+  const meJson = await meAfterUpdate.json();
+  assert.equal(meJson.user.email, 'persistent_user@example.com');
+  assert.equal(meJson.user.username, 'PersistentOne');
+
+  // Verify AI Review status, game report & interactive coach endpoints
+  const aiStatus = await fetch(`${renderBaseUrl}/api/ai/status`);
+  assert.equal(aiStatus.status, 200);
+  const aiStatusJson = await aiStatus.json();
+  assert.ok(aiStatusJson.provider);
+
+  const aiReviewRes = await fetch(`${renderBaseUrl}/api/ai/review-game`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pgn: '1. e4 e5 2. Nf3 Nc6',
+      openingName: 'C44 King\'s Knight Opening',
+      summary: { whiteAccuracy: 91.4, blackAccuracy: 78.2, counts: { w: {}, b: { blunder: 1 } } },
+      keyMoments: [{ moveNumber: 4, color: 'b', san: 'f6', cpLoss: 240, bestMoveSan: 'Nf6' }],
+    }),
+  });
+  assert.equal(aiReviewRes.status, 200);
+  const aiReviewJson = await aiReviewRes.json();
+  assert.ok(aiReviewJson.headline && aiReviewJson.narrative);
+  assert.ok(Array.isArray(aiReviewJson.takeaways) && aiReviewJson.takeaways.length > 0);
+
+  const aiChatRes = await fetch(`${renderBaseUrl}/api/ai/coach-chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      question: 'What is White\'s best plan?',
+      fen: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3',
+      topLines: [{ multipv: 1, depth: 12, scoreCp: 32, bestMoveUci: 'f1b5', bestMoveSan: 'Bb5', pvSan: ['Bb5', 'a6', 'Ba4'] }],
+    }),
+  });
+  assert.equal(aiChatRes.status, 200);
+  const aiChatJson = await aiChatRes.json();
+  assert.match(aiChatJson.answer, /Bb5/);
 });

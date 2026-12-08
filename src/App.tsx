@@ -78,7 +78,10 @@ import {
   fetchAuthProviders,
   fetchCurrentUser,
   fetchPublicRoomsApi,
+  getCachedUser,
+  getStoredToken,
   rewardCoinsApi,
+  setEquippedTitleApi,
   setGodPowerLockApi,
   setStoredToken,
 } from './services/authClient';
@@ -87,6 +90,7 @@ import {
   loadOpeningsBook,
   OpeningEntry,
 } from './services/openingsService';
+import { requestAiGameReviewApi } from './services/aiReviewClient';
 import { onlineClient, ServerRoomPayload } from './services/onlineClient';
 import {
   AnalyzedMove,
@@ -278,8 +282,10 @@ export function App() {
     dismissed?: boolean;
   } | null>(null);
 
-  // Auth, Elo & Fair Play State
-  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  // Auth, Elo & Fair Play State (hydrate immediately from cached profile so updates/cold starts never flash logged out)
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(() =>
+    getStoredToken() ? getCachedUser() : null
+  );
   const [recentRatedMatches, setRecentRatedMatches] = useState<RatedMatchRecord[]>([]);
   const [authProviders, setAuthProviders] = useState<AuthProviders>({
     local: true,
@@ -849,6 +855,8 @@ export function App() {
           setRecentRatedMatches(res.matches);
           setPlayerName(res.user.username);
           setOnlineRated(true);
+        } else {
+          setCurrentUser(null);
         }
       })
       .catch(() => {});
@@ -2042,7 +2050,7 @@ export function App() {
           });
           playOutcomeSound(msg.result, onlineColorRef.current);
 
-          if (msg.eloUpdates) {
+          if (msg.eloUpdates || msg.earnedSlayerTitle) {
             fetchCurrentUser()
               .then((res) => {
                 if (res?.user) {
@@ -2051,6 +2059,18 @@ export function App() {
                 }
               })
               .catch(() => {});
+          }
+
+          if (
+            msg.earnedSlayerTitle &&
+            !msg.isSpectator &&
+            msg.earnedSlayerTitle.winnerColor === onlineColorRef.current
+          ) {
+            soundManager.playPromotionCelebration();
+            setConfettiState((p) => ({
+              key: p.key + 1,
+              text: `${msg.earnedSlayerTitle!.icon} Cool Title Earned: ${msg.earnedSlayerTitle!.title}!`,
+            }));
           }
 
           if (msg.result === '1-0' || msg.result === '0-1' || msg.result === '1/2-1/2') {
@@ -2217,6 +2237,45 @@ export function App() {
           setExploreLastMove(null);
           setSelectedSquare(null);
           setViewPly(firstKey ? firstKey.ply : 1);
+
+          // Enrich with server AI Coach (Gemini / OpenAI when key is configured, or GM Neural Coach)
+          requestAiGameReviewApi({
+            pgn: currentPgn,
+            openingName: currentOpening ? `${currentOpening.e} ${currentOpening.n}` : '',
+            summary: res.summary,
+            analyzedMoves: res.analyzedMoves,
+          })
+            .then((aiRes) => {
+              if (!aiRes) return;
+              setGameSummary((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      aiReport: {
+                        provider: aiRes.provider,
+                        liveLlm: aiRes.liveLlm,
+                        headline: aiRes.headline,
+                        narrative: aiRes.narrative,
+                        takeaways: aiRes.takeaways,
+                      },
+                    }
+                  : prev
+              );
+              if (aiRes.moveNotes && Object.keys(aiRes.moveNotes).length > 0) {
+                setAnalyzedMoves((prev) =>
+                  prev.map((m) => {
+                    const custom = aiRes.moveNotes[String(m.ply)];
+                    if (!custom) return m;
+                    return {
+                      ...m,
+                      explanation: custom.explanation || m.explanation,
+                      coachingTip: custom.coachingTip || m.coachingTip,
+                    };
+                  })
+                );
+              }
+            })
+            .catch(() => {});
         }
       })
       .catch(() => {
@@ -2428,7 +2487,11 @@ export function App() {
           <div className="player-id">
             <div className="player-name-row">
               <span>{getPlayerLabel(c)}</span>
-              <RoleBadge role={roleInfo?.role} title={roleInfo?.title} />
+              <RoleBadge
+                role={roleInfo?.role}
+                title={roleInfo?.title}
+                earnedTitle={roleInfo?.activeEarnedTitle}
+              />
             </div>
             <div className="captured-row">
               {captured.map((p, idx) => (
@@ -2780,7 +2843,11 @@ export function App() {
                   onClick={() => setShowLeaderboardModal(true)}
                   title="View Profile & Elo"
                 >
-                  <RoleBadge role={currentUser.role} title={currentUser.title} />
+                  <RoleBadge
+                    role={currentUser.role}
+                    title={currentUser.title}
+                    earnedTitle={currentUser.activeEarnedTitle}
+                  />
                   <span className="user-chip-name">{currentUser.username}</span>
                   <span className="user-chip-elo">{currentUser.elo}</span>
                 </button>
@@ -3004,7 +3071,11 @@ export function App() {
                     className="rail-user-info"
                     onClick={() => setShowLeaderboardModal(true)}
                   >
-                    <RoleBadge role={currentUser.role} title={currentUser.title} />
+                    <RoleBadge
+                      role={currentUser.role}
+                      title={currentUser.title}
+                      earnedTitle={currentUser.activeEarnedTitle}
+                    />
                     <div className="rail-user-meta">
                       <strong>{currentUser.username}</strong>
                       <span>{currentUser.elo} Elo</span>
@@ -4897,6 +4968,20 @@ export function App() {
           dailySolvedToday={
             playerStats.dailyPuzzleSolvedDate === new Date().toISOString().slice(0, 10)
           }
+          isSignedIn={Boolean(currentUser)}
+          earnedTitles={currentUser?.earnedTitles || []}
+          activeEarnedTitle={currentUser?.activeEarnedTitle || null}
+          onEquipEarnedTitle={async (title) => {
+            if (!currentUser) return 'Sign in to equip earned titles.';
+            try {
+              const res = await setEquippedTitleApi(title);
+              setCurrentUser(res.user);
+              soundManager.playClick();
+              return null;
+            } catch (err) {
+              return err instanceof Error ? err.message : 'Failed to update title.';
+            }
+          }}
           onPlayDailyPuzzle={(puzzleIdx) => {
             setMode('puzzles');
             setRushMode(false);

@@ -77,6 +77,8 @@ export interface AnalyzedMove {
   mateAfter?: number;
   bestMoveUci?: string;
   bestMoveSan?: string;
+  bestLineSan?: string[];
+  tacticalMotifs?: string[];
   cpLoss: number;
   classification: MoveClassification;
   explanation?: string;
@@ -85,9 +87,31 @@ export interface AnalyzedMove {
   reviewArrows?: BoardAnnotationArrow[];
 }
 
+export interface PhaseAccuracySummary {
+  opening: number | null;
+  middlegame: number | null;
+  endgame: number | null;
+}
+
+export interface AiGameCoachReport {
+  provider: 'gemini' | 'openai' | 'neural-gm';
+  liveLlm: boolean;
+  headline: string;
+  narrative: string;
+  takeaways: string[];
+}
+
 export interface GameSummary {
   whiteAccuracy: number;
   blackAccuracy: number;
+  whiteEstElo?: number;
+  blackEstElo?: number;
+  criticalPly?: number;
+  phases?: {
+    w: PhaseAccuracySummary;
+    b: PhaseAccuracySummary;
+  };
+  aiReport?: AiGameCoachReport;
   counts: {
     w: Record<MoveClassification, number>;
     b: Record<MoveClassification, number>;
@@ -143,6 +167,7 @@ export interface UserProfile {
   provider: 'local' | 'google' | 'microsoft';
   role: UserRole;
   title: string | null;
+  activeEarnedTitle?: string | null;
   elo: number;
   peakElo: number;
   wins: number;
@@ -156,6 +181,7 @@ export interface UserProfile {
   banned?: boolean;
   muted?: boolean;
   powersSuppressed?: boolean;
+  earnedTitles?: string[];
   godPowerLock?: import('../../shared/roles').PowerLockState;
   createdAt: string;
 }
@@ -212,6 +238,7 @@ export interface LeaderboardEntry {
   username: string;
   role: UserRole;
   title: string | null;
+  activeEarnedTitle?: string | null;
   elo: number;
   peakElo: number;
   wins: number;
@@ -248,6 +275,7 @@ export interface OnlinePlayerSummary {
   elo: number | null;
   role: UserRole;
   title: string | null;
+  activeEarnedTitle?: string | null;
   isGuest: boolean;
   connected: boolean;
 }

@@ -1,7 +1,7 @@
-import React, { useContext } from 'react';
+import React, { useContext, useId } from 'react';
 import { Color } from 'chess.js';
 import { AnyPieceSymbol } from '../../shared/fairyPieces';
-import { PieceSkin } from '../constants/pieceSkins';
+import { PieceSkin, TexturePattern } from '../constants/pieceSkins';
 
 const PieceSkinContext = React.createContext<PieceSkin | null>(null);
 
@@ -17,6 +17,191 @@ interface PieceSvgProps {
   skinOverride?: PieceSkin | null;
 }
 
+function renderSkinPattern(
+  patId: string,
+  baseColor: string,
+  accentColor: string,
+  strokeColor: string,
+  pattern: TexturePattern
+) {
+  switch (pattern) {
+    case 'wood':
+    case 'burl':
+      return (
+        <pattern id={patId} width="18" height="18" patternUnits="userSpaceOnUse">
+          <rect width="18" height="18" fill={baseColor} />
+          <path
+            d="M0 3 Q6 1 12 3 T18 3 M0 9 Q5 12 10 8 T18 9 M0 15 Q7 13 13 16 T18 15"
+            fill="none"
+            stroke={accentColor}
+            strokeWidth="1.2"
+            strokeOpacity="0.65"
+          />
+          {pattern === 'burl' && (
+            <ellipse
+              cx="9"
+              cy="9"
+              rx="4"
+              ry="2.2"
+              fill="none"
+              stroke={strokeColor}
+              strokeWidth="0.9"
+              strokeOpacity="0.5"
+            />
+          )}
+        </pattern>
+      );
+    case 'carbon':
+    case 'hex_armor':
+      return pattern === 'carbon' ? (
+        <pattern id={patId} width="8" height="8" patternUnits="userSpaceOnUse">
+          <rect width="8" height="8" fill={baseColor} />
+          <rect x="0" y="0" width="4" height="4" fill={accentColor} fillOpacity="0.38" />
+          <rect x="4" y="4" width="4" height="4" fill={strokeColor} fillOpacity="0.32" />
+          <line x1="0" y1="4" x2="8" y2="4" stroke={accentColor} strokeWidth="0.6" strokeOpacity="0.5" />
+        </pattern>
+      ) : (
+        <pattern id={patId} width="12" height="10" patternUnits="userSpaceOnUse">
+          <rect width="12" height="10" fill={baseColor} />
+          <polygon
+            points="6,0 12,3 12,7 6,10 0,7 0,3"
+            fill="none"
+            stroke={accentColor}
+            strokeWidth="1"
+            strokeOpacity="0.7"
+          />
+        </pattern>
+      );
+    case 'marble':
+    case 'damascus':
+      return (
+        <pattern id={patId} width="20" height="20" patternUnits="userSpaceOnUse">
+          <rect width="20" height="20" fill={baseColor} />
+          <path
+            d="M0 2 C6 8, 12 4, 20 12 M2 20 C8 12, 14 17, 20 5 M0 14 Q9 9 18 18"
+            fill="none"
+            stroke={accentColor}
+            strokeWidth={pattern === 'damascus' ? '1.3' : '1.1'}
+            strokeOpacity="0.62"
+          />
+          <path
+            d="M4 0 Q10 10 6 20"
+            fill="none"
+            stroke={strokeColor}
+            strokeWidth="0.7"
+            strokeOpacity="0.4"
+          />
+        </pattern>
+      );
+    case 'crystal':
+    case 'stained_glass':
+    case 'frost':
+      return (
+        <pattern id={patId} width="16" height="16" patternUnits="userSpaceOnUse">
+          <rect width="16" height="16" fill={baseColor} />
+          <polygon points="0,0 8,0 4,8" fill={accentColor} fillOpacity="0.36" />
+          <polygon points="8,0 16,0 12,8" fill="#ffffff" fillOpacity="0.28" />
+          <polygon points="4,8 12,8 8,16" fill={strokeColor} fillOpacity="0.26" />
+          <path
+            d="M0 0 L8 16 L16 0 M0 8 L16 8"
+            stroke="#ffffff"
+            strokeWidth="0.7"
+            strokeOpacity="0.55"
+            fill="none"
+          />
+        </pattern>
+      );
+    case 'neon':
+    case 'matrix':
+    case 'lightning':
+      return (
+        <pattern id={patId} width="14" height="14" patternUnits="userSpaceOnUse">
+          <rect width="14" height="14" fill={baseColor} />
+          {pattern === 'matrix' ? (
+            <>
+              <rect x="2" y="1" width="2" height="5" fill={accentColor} fillOpacity="0.85" />
+              <rect x="7" y="6" width="2" height="6" fill={accentColor} fillOpacity="0.75" />
+              <rect x="11" y="2" width="2" height="4" fill="#ffffff" fillOpacity="0.6" />
+            </>
+          ) : (
+            <>
+              <path
+                d="M0 7 L5 7 L8 2 L14 2 M7 14 L7 9 L12 9"
+                fill="none"
+                stroke={accentColor}
+                strokeWidth="1.2"
+                strokeOpacity="0.85"
+              />
+              <circle cx="8" cy="2" r="1.3" fill="#ffffff" />
+            </>
+          )}
+        </pattern>
+      );
+    case 'galaxy':
+      return (
+        <pattern id={patId} width="18" height="18" patternUnits="userSpaceOnUse">
+          <rect width="18" height="18" fill={baseColor} />
+          <circle cx="9" cy="9" r="7" fill={accentColor} fillOpacity="0.26" />
+          <circle cx="4" cy="5" r="1" fill="#ffffff" />
+          <circle cx="14" cy="4" r="0.8" fill={accentColor} />
+          <circle cx="12" cy="13" r="1.2" fill="#ffffff" />
+          <circle cx="5" cy="14" r="0.7" fill={accentColor} />
+        </pattern>
+      );
+    case 'flame':
+      return (
+        <linearGradient id={patId} x1="0" y1="1" x2="0.2" y2="0">
+          <stop offset="0%" stopColor={accentColor} />
+          <stop offset="55%" stopColor={baseColor} />
+          <stop offset="100%" stopColor={strokeColor} />
+        </linearGradient>
+      );
+    case 'dragonscale':
+    case 'art_deco':
+    case 'celtic':
+      return (
+        <pattern id={patId} width="12" height="10" patternUnits="userSpaceOnUse">
+          <rect width="12" height="10" fill={baseColor} />
+          <path
+            d="M0 10 A6 6 0 0 1 12 10 M-6 5 A6 6 0 0 1 6 5 M6 5 A6 6 0 0 1 18 5"
+            fill="none"
+            stroke={accentColor}
+            strokeWidth="1.15"
+            strokeOpacity="0.78"
+          />
+        </pattern>
+      );
+    case 'halftone':
+      return (
+        <pattern id={patId} width="8" height="8" patternUnits="userSpaceOnUse">
+          <rect width="8" height="8" fill={baseColor} />
+          <circle cx="2" cy="2" r="1.3" fill={accentColor} fillOpacity="0.65" />
+          <circle cx="6" cy="6" r="1.3" fill={accentColor} fillOpacity="0.65" />
+        </pattern>
+      );
+    case 'metallic':
+      return (
+        <linearGradient id={patId} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor={baseColor} />
+          <stop offset="45%" stopColor="#ffffff" stopOpacity="0.92" />
+          <stop offset="55%" stopColor={accentColor} />
+          <stop offset="100%" stopColor={baseColor} />
+        </linearGradient>
+      );
+    default:
+      // prism & godforge iridescent mythic filigree
+      return (
+        <pattern id={patId} width="18" height="18" patternUnits="userSpaceOnUse">
+          <rect width="18" height="18" fill={baseColor} />
+          <path d="M0 18 L18 0" stroke="#38bdf8" strokeWidth="2.5" strokeOpacity="0.45" />
+          <path d="M-6 12 L12 -6" stroke="#f472b6" strokeWidth="2.5" strokeOpacity="0.4" />
+          <path d="M6 24 L24 6" stroke={accentColor} strokeWidth="2.8" strokeOpacity="0.6" />
+          <circle cx="9" cy="9" r="3" fill="none" stroke="#ffffff" strokeWidth="0.9" strokeOpacity="0.8" />
+        </pattern>
+      );
+  }
+}
+
 export const PieceSvg: React.FC<PieceSvgProps> = ({
   type,
   color,
@@ -25,7 +210,8 @@ export const PieceSvg: React.FC<PieceSvgProps> = ({
 }) => {
   const ctxSkin = useContext(PieceSkinContext);
   const skin = skinOverride !== undefined ? skinOverride : ctxSkin;
-  const fill = skin
+  const uid = useId().replace(/:/g, '');
+  const baseFill = skin
     ? color === 'w'
       ? skin.whiteColor
       : skin.blackColor
@@ -45,12 +231,27 @@ export const PieceSvg: React.FC<PieceSvgProps> = ({
     ? '#3f3f46'
     : '#cbd5e1';
 
+  const patId = `pat-${uid}`;
+  const fill = skin ? `url(#${patId})` : baseFill;
+  const hasGlow = Boolean(skin && (skin.emissiveIntensity || 0) >= 0.3);
+
   return (
     <svg
       viewBox="0 0 45 45"
       className={className}
-      style={{ width: '100%', height: '100%', display: 'block', pointerEvents: 'none' }}
+      style={{
+        width: '100%',
+        height: '100%',
+        display: 'block',
+        pointerEvents: 'none',
+        filter: hasGlow && skin ? `drop-shadow(0 0 2.5px ${skin.accentColor})` : undefined,
+      }}
     >
+      {skin && (
+        <defs>
+          {renderSkinPattern(patId, baseFill, skin.accentColor, stroke, skin.pattern)}
+        </defs>
+      )}
       {type === 'p' && (
         <path
           d="M 22.5,9 C 19.5,9 17.5,11.5 17.5,14 C 17.5,15.8 18.4,17.4 19.8,18.3 C 17.2,19.7 15.6,22.4 15.6,25.5 C 15.6,27.7 16.5,29.6 17.9,31 C 14.9,32.2 12,34.5 12,38.5 L 33,38.5 C 33,34.5 30.1,32.2 27.1,31 C 28.5,29.6 29.4,27.7 29.4,25.5 C 29.4,22.4 27.8,19.7 25.2,18.3 C 26.6,17.4 27.5,15.8 27.5,14 C 27.5,11.5 25.5,9 22.5,9 z"

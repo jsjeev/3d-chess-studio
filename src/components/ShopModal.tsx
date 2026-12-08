@@ -170,7 +170,9 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                 <div className="shop-skin-info">
                   <strong>{skin.name}</strong>
                   <span className="muted-text">
-                    {skin.isSecret ? '👑 Secret Mythic' : skin.category}
+                    {skin.isSecret
+                      ? `👑 Secret • ${skin.pattern.replace('_', ' ')}`
+                      : `${skin.category} • ${skin.pattern.replace('_', ' ')}`}
                   </span>
                 </div>
 

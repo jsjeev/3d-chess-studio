@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { db } from './db.js';
+import { db, getDataDir } from './db.js';
 import {
   canAssignRole,
   canModerateTarget,
@@ -17,7 +17,28 @@ let cachedSecret = null;
 function getAuthSecret() {
   if (process.env.AUTH_SECRET) return process.env.AUTH_SECRET;
   if (cachedSecret) return cachedSecret;
-  const secretPath = path.join(__dirname, 'data', 'auth.secret');
+
+  const dataDir = getDataDir();
+  const hasPersistentDisk =
+    Boolean(process.env.CHESS_DATA_DIR || process.env.RENDER_DISK_PATH) ||
+    dataDir === '/var/data';
+
+  // On Render without a manually configured AUTH_SECRET or persistent disk, derive a
+  // deterministic key from Render's immutable service identity so updates never log users out.
+  if (!hasPersistentDisk && (process.env.RENDER || process.env.RENDER_SERVICE_ID || process.env.RENDER_EXTERNAL_HOSTNAME)) {
+    const seed =
+      process.env.RENDER_SERVICE_ID ||
+      process.env.RENDER_EXTERNAL_HOSTNAME ||
+      process.env.GOD_EMAILS ||
+      '3d-chess-studio-render';
+    cachedSecret = crypto
+      .createHmac('sha256', '3d-chess-studio-render-persistent-session-key-v1')
+      .update(`${seed}:${process.env.RENDER_SERVICE_NAME || '3d-chess-studio'}`)
+      .digest('hex');
+    return cachedSecret;
+  }
+
+  const secretPath = path.join(dataDir, 'auth.secret');
   const dir = path.dirname(secretPath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   if (fs.existsSync(secretPath)) {
@@ -49,7 +70,7 @@ export function createSessionToken(userOrId) {
   const userId = typeof userOrId === 'string' ? userOrId : userObj?.id;
   const payload = {
     sub: userId,
-    exp: Date.now() + 1000 * 60 * 60 * 24 * 90, // 90 days
+    exp: Date.now() + 1000 * 60 * 60 * 24 * 365, // 365 days, auto-renewed on /api/auth/me
     ...(userObj
       ? {
           profile: {
@@ -66,6 +87,8 @@ export function createSessionToken(userOrId) {
             coins: userObj.coins ?? 250,
             unlockedSkins: userObj.unlockedSkins || ['classic-boxwood'],
             equippedSkin: userObj.equippedSkin || 'classic-boxwood',
+            earnedTitles: Array.isArray(userObj.earnedTitles) ? userObj.earnedTitles : [],
+            activeEarnedTitle: userObj.activeEarnedTitle || null,
             fairPlayAccepted: Boolean(userObj.fairPlayAccepted),
           },
         }
@@ -234,7 +257,18 @@ export function registerAuthRoutes(app, options = {}) {
       return res.status(401).json({ error: 'Sign in required.' });
     }
     const updated = db.acceptFairPlay(user.id);
-    return res.json({ user: db.sanitizeUser(updated) });
+    return res.json({ user: db.sanitizeUser(updated), token: createSessionToken(updated) });
+  });
+
+  app.post('/api/auth/equipped-title', (req, res) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Sign in required.' });
+    }
+    const result = db.setEquippedEarnedTitle(user.id, req.body?.title ?? null);
+    if (result.error) return res.status(400).json({ error: result.error });
+    const fresh = db.findUserById(user.id);
+    return res.json({ user: result.user, token: createSessionToken(fresh) });
   });
 
   // Google OAuth 2.0
@@ -468,9 +502,14 @@ export function registerAuthRoutes(app, options = {}) {
     const nextDisabledRoles = Array.isArray(req.body?.disabledPowerRoles)
       ? req.body.disabledPowerRoles
       : current.disabledPowerRoles;
+    const nextAllowSlayerTitles =
+      typeof req.body?.allowEarnedSlayerTitles === 'boolean'
+        ? req.body.allowEarnedSlayerTitles
+        : current.allowEarnedSlayerTitles;
     const updated = db.setPowerLockSettings({
       disableAllStaffPowers: nextDisableAll,
       disabledPowerRoles: nextDisabledRoles,
+      allowEarnedSlayerTitles: nextAllowSlayerTitles,
     });
     if (typeof options.onPowerLockChange === 'function') {
       options.onPowerLockChange(updated);
@@ -549,7 +588,7 @@ export function registerAuthRoutes(app, options = {}) {
     if (!user) return res.status(401).json({ error: 'Sign in required.' });
     const amt = Math.max(1, Math.min(150, Math.round(Number(req.body?.amount) || 0)));
     const updated = db.awardCoins(user.id, amt);
-    return res.json({ user: updated });
+    return res.json({ user: updated, token: createSessionToken(db.findUserById(user.id)) });
   });
 
   app.post('/api/shop/buy', (req, res) => {

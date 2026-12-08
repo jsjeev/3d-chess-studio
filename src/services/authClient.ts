@@ -7,6 +7,7 @@ import {
 } from '../types/chess';
 
 const TOKEN_KEY = 'grandmaster_3d_chess_auth_token_v1';
+const CACHED_USER_KEY = 'grandmaster_3d_chess_cached_user_v1';
 
 export function getStoredToken(): string | null {
   try {
@@ -16,10 +17,34 @@ export function getStoredToken(): string | null {
   }
 }
 
+export function getCachedUser(): UserProfile | null {
+  try {
+    const raw = localStorage.getItem(CACHED_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && parsed.id ? (parsed as UserProfile) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedUser(user: UserProfile | null) {
+  try {
+    if (user) localStorage.setItem(CACHED_USER_KEY, JSON.stringify(user));
+    else localStorage.removeItem(CACHED_USER_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function setStoredToken(token: string | null) {
   try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
+    if (token) {
+      localStorage.setItem(TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(CACHED_USER_KEY);
+    }
   } catch {
     // ignore storage errors
   }
@@ -60,6 +85,7 @@ export async function registerAccount(
     body: JSON.stringify({ email, username, password }),
   });
   setStoredToken(res.token);
+  setCachedUser(res.user);
   return res;
 }
 
@@ -72,6 +98,7 @@ export async function loginAccount(
     body: JSON.stringify({ email, password }),
   });
   setStoredToken(res.token);
+  setCachedUser(res.user);
   return res;
 }
 
@@ -81,7 +108,8 @@ export async function fetchCurrentUser(): Promise<{
   token?: string;
 } | null> {
   if (!getStoredToken()) return null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const delays = [1500, 2500, 3500, 5000, 6000];
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
     try {
       const res = await apiFetch<{
         user: UserProfile;
@@ -91,6 +119,9 @@ export async function fetchCurrentUser(): Promise<{
       if (res.token) {
         setStoredToken(res.token);
       }
+      if (res.user) {
+        setCachedUser(res.user);
+      }
       return res;
     } catch (err) {
       const status = (err as { status?: number })?.status;
@@ -98,18 +129,21 @@ export async function fetchCurrentUser(): Promise<{
         setStoredToken(null);
         return null;
       }
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 1500));
+      if (attempt < delays.length) {
+        await new Promise((r) => setTimeout(r, delays[attempt]));
       }
     }
   }
-  return null;
+  const cached = getCachedUser();
+  return cached ? { user: cached, matches: [] } : null;
 }
 
 export async function acceptFairPlayPolicy(): Promise<UserProfile> {
-  const res = await apiFetch<{ user: UserProfile }>('/api/auth/accept-fair-play', {
+  const res = await apiFetch<{ user: UserProfile; token?: string }>('/api/auth/accept-fair-play', {
     method: 'POST',
   });
+  if (res.token) setStoredToken(res.token);
+  setCachedUser(res.user);
   return res.user;
 }
 
@@ -144,11 +178,24 @@ export async function fetchStaffOverview(): Promise<{
 export async function setGodPowerLockApi(payload: {
   disableAllStaffPowers?: boolean;
   disabledPowerRoles?: import('../../shared/roles').UserRole[];
+  allowEarnedSlayerTitles?: boolean;
 }): Promise<{ powerLock: import('../../shared/roles').PowerLockState; user: UserProfile }> {
   return apiFetch('/api/god/power-lock', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export async function setEquippedTitleApi(
+  title: string | null
+): Promise<{ user: UserProfile; token?: string }> {
+  const res = await apiFetch<{ user: UserProfile; token?: string }>('/api/auth/equipped-title', {
+    method: 'POST',
+    body: JSON.stringify({ title }),
+  });
+  if (res.token) setStoredToken(res.token);
+  setCachedUser(res.user);
+  return res;
 }
 
 export async function setUserRoleApi(
@@ -294,6 +341,7 @@ export async function buySkinApi(
     body: JSON.stringify({ skinId, price, isSecret }),
   });
   if (res.token) setStoredToken(res.token);
+  setCachedUser(res.user);
   return res;
 }
 
@@ -306,16 +354,22 @@ export async function equipSkinApi(
     body: JSON.stringify({ skinId, isSecret }),
   });
   if (res.token) setStoredToken(res.token);
+  setCachedUser(res.user);
   return res;
 }
 
-export async function rewardCoinsApi(amount: number): Promise<{ user: UserProfile } | null> {
+export async function rewardCoinsApi(
+  amount: number
+): Promise<{ user: UserProfile; token?: string } | null> {
   if (!getStoredToken()) return null;
   try {
-    return await apiFetch<{ user: UserProfile }>('/api/shop/reward', {
+    const res = await apiFetch<{ user: UserProfile; token?: string }>('/api/shop/reward', {
       method: 'POST',
       body: JSON.stringify({ amount }),
     });
+    if (res.token) setStoredToken(res.token);
+    setCachedUser(res.user);
+    return res;
   } catch {
     return null;
   }

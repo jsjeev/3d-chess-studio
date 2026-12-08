@@ -41,6 +41,12 @@ export interface ServerRoomPayload {
   actorRole?: string | null;
   powersSuppressed?: boolean;
   godPowerLock?: import('../../shared/roles').PowerLockState;
+  earnedSlayerTitle?: {
+    winnerColor: 'w' | 'b';
+    title: string;
+    icon: string;
+    newlyEarned: boolean;
+  };
 }
 
 type MessageListener = (msg: ServerRoomPayload) => void;

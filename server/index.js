@@ -7,6 +7,7 @@ import { WebSocketServer } from 'ws';
 import { Chess } from 'chess.js';
 import { loadEnvFile } from './env.js';
 import { db } from './db.js';
+import { registerAiReviewRoutes } from './aiReview.js';
 import { calculateEloUpdate } from './elo.js';
 import {
   getAuthenticatedUser,
@@ -63,6 +64,7 @@ registerAuthRoutes(app, {
     broadcastPowerSealState();
   },
 });
+registerAiReviewRoutes(app);
 
 const rooms = new Map();
 const quickMatchQueue = [];
@@ -109,6 +111,7 @@ function resolveSocketIdentity(ws, msg) {
           elo: user.elo,
           role: user.role,
           title: user.title,
+          activeEarnedTitle: user.activeEarnedTitle || null,
           fairPlayAccepted: isStaffRole(user.role) ? true : Boolean(user.fairPlayAccepted),
           banned: Boolean(user.banned),
           muted: Boolean(user.muted),
@@ -159,6 +162,7 @@ function formatPlayerSummary(player) {
     elo: player.elo,
     role: player.role,
     title: player.title,
+    activeEarnedTitle: player.activeEarnedTitle || null,
     isGuest: player.isGuest,
     connected: Boolean(player.ws && player.ws.readyState === 1),
   };
@@ -268,7 +272,31 @@ function finalizeGame(room, result, reason, isAbort = false) {
     if (room.players.b?.userId) db.awardCoins(room.players.b.userId, 20);
   }
 
-  broadcastRoomState(room, 'game_over');
+  let earnedSlayerTitle = null;
+  if (!isAbort && (plies >= 2 || room.forceRatedOnEnd) && (result === '1-0' || result === '0-1')) {
+    const winColor = result === '1-0' ? 'w' : 'b';
+    const loseColor = winColor === 'w' ? 'b' : 'w';
+    const winSeat = room.players[winColor];
+    const loseSeat = room.players[loseColor];
+    if (winSeat?.userId && loseSeat) {
+      const loseUser = loseSeat.userId ? db.findUserById(loseSeat.userId) : null;
+      const defeatedRole = loseUser?.role || loseSeat.role;
+      const slayerRes = db.awardSlayerTitleForWin(winSeat.userId, defeatedRole);
+      if (slayerRes?.unlocked) {
+        if (slayerRes.user?.activeEarnedTitle) {
+          winSeat.activeEarnedTitle = slayerRes.user.activeEarnedTitle;
+        }
+        earnedSlayerTitle = {
+          winnerColor: winColor,
+          title: slayerRes.title,
+          icon: slayerRes.icon,
+          newlyEarned: Boolean(slayerRes.newlyEarned),
+        };
+      }
+    }
+  }
+
+  broadcastRoomState(room, 'game_over', earnedSlayerTitle ? { earnedSlayerTitle } : {});
 }
 
 function startRoomGame(room) {

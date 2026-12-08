@@ -74,7 +74,11 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
                   <span className="leader-rank">#{entry.rank}</span>
                   <div className="leader-name-wrap">
                     <span className="leader-name">{entry.username}</span>
-                    <RoleBadge role={entry.role} title={entry.title} />
+                    <RoleBadge
+                      role={entry.role}
+                      title={entry.title}
+                      earnedTitle={entry.activeEarnedTitle}
+                    />
                   </div>
                   <span className="leader-record">
                     {entry.wins}W / {entry.losses}L / {entry.draws}D
@@ -99,7 +103,11 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
                   <div>
                     <div className="inline-flex-center" style={{ gap: 8 }}>
                       <strong style={{ fontSize: 16 }}>{currentUser.username}</strong>
-                      <RoleBadge role={currentUser.role} title={currentUser.title} />
+                      <RoleBadge
+                        role={currentUser.role}
+                        title={currentUser.title}
+                        earnedTitle={currentUser.activeEarnedTitle}
+                      />
                     </div>
                     <div className="muted-text" style={{ marginTop: 2 }}>
                       {currentUser.email} • Provider: {currentUser.provider.toUpperCase()}

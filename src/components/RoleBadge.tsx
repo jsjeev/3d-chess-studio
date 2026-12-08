@@ -1,14 +1,17 @@
 import React from 'react';
-import { Crown, Flame, Shield, ShieldAlert, Sparkles, Zap } from 'lucide-react';
-import { getSuperAdminTier, isStaffRole } from '../../shared/roles';
+import { Crown, Flame, Shield, ShieldAlert, Sparkles, Swords, Zap } from 'lucide-react';
+import { getSlayerTitleDef, getSuperAdminTier, isStaffRole } from '../../shared/roles';
 
 interface RoleBadgeProps {
   role?: string | null;
   title?: string | null;
+  earnedTitle?: string | null;
 }
 
-export const RoleBadge: React.FC<RoleBadgeProps> = ({ role, title }) => {
-  if (!title && !isStaffRole(role)) return null;
+export const RoleBadge: React.FC<RoleBadgeProps> = ({ role, title, earnedTitle }) => {
+  const hasRole = Boolean(title || isStaffRole(role));
+  const slayerDef = getSlayerTitleDef(earnedTitle);
+  if (!hasRole && !slayerDef) return null;
 
   const isGod = role === 'god' || title?.toLowerCase() === 'god';
   const isOwner = role === 'owner' || title?.toLowerCase() === 'owner';
@@ -49,9 +52,22 @@ export const RoleBadge: React.FC<RoleBadgeProps> = ({ role, title }) => {
   }
 
   return (
-    <span className={`role-badge ${variantClass}`} title={`${label} title`}>
-      <Icon size={10} />
-      <span>{label.toUpperCase()}</span>
-    </span>
+    <>
+      {hasRole && (
+        <span className={`role-badge ${variantClass}`} title={`${label} rank`}>
+          <Icon size={10} />
+          <span>{label.toUpperCase()}</span>
+        </span>
+      )}
+      {slayerDef && (
+        <span
+          className={`slayer-title-pill tier-${slayerDef.tierRank}`}
+          title={slayerDef.description}
+        >
+          <Swords size={10} />
+          <span>{slayerDef.title.toUpperCase()}</span>
+        </span>
+      )}
+    </>
   );
 };

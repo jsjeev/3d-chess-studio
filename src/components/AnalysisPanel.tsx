@@ -12,13 +12,16 @@ import {
   Cpu,
   History,
   Lightbulb,
+  MessageSquare,
   Play,
   Search,
+  Send,
   Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { CLASSIC_GAMES } from '../constants/chessConfig';
+import { askAiCoachChatApi } from '../services/aiReviewClient';
 import { loadOpeningsBook, OpeningEntry } from '../services/openingsService';
 import {
   AnalyzedMove,
@@ -120,6 +123,46 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [copiedType, setCopiedType] = useState<'fen' | 'pgn' | null>(null);
+  const [coachQuestion, setCoachQuestion] = useState('');
+  const [coachLoading, setCoachLoading] = useState(false);
+  const [coachReply, setCoachReply] = useState<{
+    question: string;
+    answer: string;
+    provider: string;
+    liveLlm: boolean;
+  } | null>(null);
+
+  const handleAskCoach = async (promptText: string) => {
+    const q = promptText.trim();
+    if (!q || coachLoading) return;
+    setCoachLoading(true);
+    try {
+      const res = await askAiCoachChatApi({
+        question: q,
+        fen,
+        pgn,
+        currentMove: currentAnalysis,
+        topLines: engineLines,
+        summary: gameSummary,
+      });
+      setCoachReply({
+        question: q,
+        answer: res.answer,
+        provider: res.provider,
+        liveLlm: res.liveLlm,
+      });
+      setCoachQuestion('');
+    } catch (err) {
+      setCoachReply({
+        question: q,
+        answer: err instanceof Error ? err.message : 'Unable to reach AI Coach.',
+        provider: 'neural-gm',
+        liveLlm: false,
+      });
+    } finally {
+      setCoachLoading(false);
+    }
+  };
 
   useEffect(() => {
     loadOpeningsBook().then(setOpeningsBook).catch(() => {});
@@ -306,10 +349,25 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                 <div className="ai-coach-explanation">{currentAnalysis.explanation}</div>
               )}
 
+              {currentAnalysis.tacticalMotifs && currentAnalysis.tacticalMotifs.length > 0 && (
+                <div className="ai-motif-row">
+                  {currentAnalysis.tacticalMotifs.map((motif) => (
+                    <span key={motif} className="ai-motif-pill">
+                      {motif}
+                    </span>
+                  ))}
+                </div>
+              )}
+
               {currentAnalysis.bestMoveSan &&
                 currentAnalysis.bestMoveSan !== currentAnalysis.san && (
                   <div className="verdict-best">
                     Stockfish best move: <strong>{currentAnalysis.bestMoveSan}</strong>
+                    {currentAnalysis.bestLineSan && currentAnalysis.bestLineSan.length > 1 && (
+                      <span className="muted-text" style={{ marginLeft: 6 }}>
+                        ({currentAnalysis.bestLineSan.slice(0, 5).join(' ')})
+                      </span>
+                    )}
                   </div>
                 )}
 
@@ -422,12 +480,72 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
                 <div className="accuracy-card is-white">
                   <span className="acc-label">White Accuracy</span>
                   <strong className="acc-value">{gameSummary.whiteAccuracy}%</strong>
+                  {gameSummary.whiteEstElo && (
+                    <span className="muted-text" style={{ fontSize: 11 }}>
+                      ~{gameSummary.whiteEstElo} Est. Elo
+                    </span>
+                  )}
                 </div>
                 <div className="accuracy-card is-black">
                   <span className="acc-label">Black Accuracy</span>
                   <strong className="acc-value">{gameSummary.blackAccuracy}%</strong>
+                  {gameSummary.blackEstElo && (
+                    <span className="muted-text" style={{ fontSize: 11 }}>
+                      ~{gameSummary.blackEstElo} Est. Elo
+                    </span>
+                  )}
                 </div>
               </div>
+
+              {gameSummary.aiReport && (
+                <div className="ai-report-card">
+                  <div className="staff-row-top">
+                    <div className="inline-flex-center" style={{ gap: 6 }}>
+                      <Sparkles size={13} color="#a78bfa" />
+                      <strong style={{ fontSize: 12.5 }}>{gameSummary.aiReport.headline}</strong>
+                    </div>
+                    <span className="pill-badge" style={{ fontSize: 10 }}>
+                      {gameSummary.aiReport.liveLlm
+                        ? `Live ${gameSummary.aiReport.provider.toUpperCase()} AI`
+                        : 'GM Neural Coach'}
+                    </span>
+                  </div>
+                  <p className="ai-report-narrative">{gameSummary.aiReport.narrative}</p>
+                  {gameSummary.phases && (
+                    <div className="phase-grid">
+                      {(['opening', 'middlegame', 'endgame'] as const).map((ph) => {
+                        const wv = gameSummary.phases!.w[ph];
+                        const bv = gameSummary.phases!.b[ph];
+                        if (wv === null && bv === null) return null;
+                        return (
+                          <div key={ph} className="phase-pill">
+                            <span>{ph.charAt(0).toUpperCase() + ph.slice(1)}</span>
+                            <strong>
+                              {wv ?? '—'}% / {bv ?? '—'}%
+                            </strong>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {gameSummary.aiReport.takeaways.length > 0 && (
+                    <ul className="ai-takeaways-list">
+                      {gameSummary.aiReport.takeaways.map((tip, i) => (
+                        <li key={i}>{tip}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {gameSummary.criticalPly && (
+                    <button
+                      type="button"
+                      className="btn-xs btn-secondary"
+                      onClick={() => onSelectPly(gameSummary.criticalPly!)}
+                    >
+                      <ArrowRight size={11} /> Jump to Critical Turning Point
+                    </button>
+                  )}
+                </div>
+              )}
 
               <div className="counts-table">
                 {(['brilliant', 'great', 'best', 'inaccuracy', 'mistake', 'blunder'] as MoveClassification[]).map(
@@ -453,6 +571,66 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({
               />
             </>
           )}
+
+          <div className="ai-ask-coach-box">
+            <div className="staff-row-top">
+              <div className="inline-flex-center" style={{ gap: 6 }}>
+                <MessageSquare size={13} color="#38bdf8" />
+                <strong style={{ fontSize: 12 }}>Ask AI Coach</strong>
+              </div>
+              <span className="muted-text" style={{ fontSize: 10.5 }}>
+                Position Q&A
+              </span>
+            </div>
+            <div className="ai-quick-prompts">
+              {[
+                'Explain this position',
+                'Why is the best move strong?',
+                'What is my best plan?',
+              ].map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  className="btn-xs btn-secondary"
+                  disabled={coachLoading}
+                  onClick={() => handleAskCoach(q)}
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+            <form
+              className="chat-input-row"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleAskCoach(coachQuestion);
+              }}
+            >
+              <input
+                type="text"
+                className="text-input"
+                placeholder="Ask AI Coach about any move, threat, or plan..."
+                value={coachQuestion}
+                onChange={(e) => setCoachQuestion(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="btn-xs btn-primary"
+                disabled={coachLoading || !coachQuestion.trim()}
+              >
+                <Send size={12} /> {coachLoading ? '...' : 'Ask'}
+              </button>
+            </form>
+            {coachReply && (
+              <div className="ai-coach-answer">
+                <div className="muted-text" style={{ fontSize: 10.5, marginBottom: 3 }}>
+                  Q: {coachReply.question} •{' '}
+                  {coachReply.liveLlm ? coachReply.provider.toUpperCase() : 'GM Neural Coach'}
+                </div>
+                <div>{coachReply.answer}</div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

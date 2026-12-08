@@ -11,6 +11,15 @@ export type UserRole =
 export interface PowerLockState {
   disableAllStaffPowers: boolean;
   disabledPowerRoles: Exclude<UserRole, 'god' | 'player'>[];
+  allowEarnedSlayerTitles?: boolean;
+}
+
+export interface SlayerTitleDef {
+  rankRole: Exclude<UserRole, 'player'>;
+  title: string;
+  icon: string;
+  description: string;
+  tierRank: number;
 }
 
 export interface RolePermissions {
@@ -63,3 +72,7 @@ export function getRolePermissions(
   role?: string | null,
   powerLock?: PowerLockState | null
 ): RolePermissions;
+
+export const SLAYER_TITLE_DEFS: SlayerTitleDef[];
+export function getSlayerTitleForDefeatedRole(defeatedRole?: string | null): SlayerTitleDef | null;
+export function getSlayerTitleDef(titleName?: string | null): SlayerTitleDef | null;

@@ -363,6 +363,31 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                   </button>
                 );
               })}
+              <button
+                type="button"
+                className={`btn-xs ${
+                  powerLock.allowEarnedSlayerTitles !== false ? 'btn-primary' : 'btn-danger'
+                }`}
+                onClick={() =>
+                  handleAction(async () => {
+                    const nextAllow = !(powerLock.allowEarnedSlayerTitles !== false);
+                    const res = await setGodPowerLockApi({
+                      disableAllStaffPowers: powerLock.disableAllStaffPowers,
+                      disabledPowerRoles: powerLock.disabledPowerRoles,
+                      allowEarnedSlayerTitles: nextAllow,
+                    });
+                    setPowerLock(res.powerLock);
+                    setNotice(
+                      nextAllow
+                        ? 'Earned Slayer Titles ENABLED: Players earn cool titles for defeating ranked staff!'
+                        : 'Earned Slayer Titles PAUSED by God.'
+                    );
+                  })
+                }
+              >
+                <Crown size={10} /> Rank-Defeat Titles:{' '}
+                {powerLock.allowEarnedSlayerTitles !== false ? 'ON' : 'OFF'}
+              </button>
             </div>
           </div>
         )}
@@ -394,7 +419,11 @@ export const StaffPanelModal: React.FC<StaffPanelModalProps> = ({
                         <div className="staff-row-top">
                           <div className="inline-flex-center" style={{ gap: 6, flexWrap: 'wrap' }}>
                             <strong>{u.username}</strong>
-                            <RoleBadge role={u.role} title={u.title} />
+                            <RoleBadge
+                              role={u.role}
+                              title={u.title}
+                              earnedTitle={u.activeEarnedTitle}
+                            />
                             <span className="muted-text">({u.email})</span>
                             {u.banned && <span className="status-tag-danger">BANNED</span>}
                             {u.muted && <span className="status-tag-warn">MUTED</span>}
